@@ -3,7 +3,7 @@ import { AppState } from 'react-native';
 import AsyncStorage from '@react-native-async-storage/async-storage';
 import * as Network from 'expo-network';
 import { loadData, saveData, freshData } from './storage';
-import { budgetAlert, migrate, todayString } from './logic';
+import { budgetAlert, migrate, todayString, autoLogDue } from './logic';
 import { sendBudgetAlert, rescheduleBillReminders } from './notify';
 import { requestPersistentStorage, isWeb } from './platform';
 import { cleanupReceipts } from './receipts';
@@ -37,6 +37,7 @@ export function DataProvider({ children }) {
   const [activityCategory, setActivityCategory] = useState('All'); // filter on the Activity tab
   const [draft, setDraft] = useState(null); // values for the Add screen to start from
   const [reminderCount, setReminderCount] = useState(0);
+  const [autoLogged, setAutoLogged] = useState([]); // ids of payments logged automatically since the app opened
   const [today, setToday] = useState(todayString);
   const [period, setPeriod] = useState(() => periodOf(todayString()));
 
@@ -259,6 +260,25 @@ export function DataProvider({ children }) {
     return () => { live = false; sub.remove(); };
   }, [setConnected]);
 
+  // ---- Subscriptions and bills that log themselves ----
+
+  // Whenever the data or the date changes (the app opening counts), add every payment that has
+  // come due. Worked out from the latest data inside the update, so it can never run twice for
+  // the same payment; the ids are the same on every device, so two devices make one copy.
+  useEffect(() => {
+    if (!data) return;
+    let added = [];
+    setData((d) => {
+      const r = autoLogDue(d, todayRef.current);
+      added = r.transactions;
+      if (!added.length && r.recurring === d.recurring) return d;
+      return { ...d, transactions: [...d.transactions, ...added], recurring: r.recurring };
+    });
+    if (added.length) setAutoLogged((ids) => [...ids, ...added.map((t) => t.id)]);
+  }, [data, today, setData]);
+
+  const dismissAutoLogged = useCallback(() => setAutoLogged([]), []);
+
   // ---- Bill reminders ----
 
   const recurring = data?.recurring;
@@ -345,11 +365,11 @@ export function DataProvider({ children }) {
   const needsSignIn = ready && cloudAvailable && !user && mode !== 'local';
 
   const value = useMemo(() => ({
-    data, setData, update, saveTx, delTx, period, setPeriod, today, reminderCount,
+    data, setData, update, saveTx, delTx, period, setPeriod, today, reminderCount, autoLogged, dismissAutoLogged,
     ready, needsSignIn,
     activityCategory, setActivityCategory, draft, startDraft,
     account: { cloudAvailable, user: user || null, mode, syncStatus, syncError, online, hasUnsynced, retrySync, signIn, signOut, chooseLocal, startSignIn },
-  }), [data, setData, update, saveTx, delTx, period, today, reminderCount, ready, needsSignIn, activityCategory, draft, startDraft,
+  }), [data, setData, update, saveTx, delTx, period, today, reminderCount, autoLogged, dismissAutoLogged, ready, needsSignIn, activityCategory, draft, startDraft,
     user, mode, syncStatus, syncError, online, hasUnsynced, retrySync, signIn, signOut, chooseLocal, startSignIn]);
 
   return <DataContext.Provider value={value}>{children}</DataContext.Provider>;

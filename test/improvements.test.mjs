@@ -143,7 +143,7 @@ assert.equal(d0.recurring.subscriptions[0].category, 'Fun');
 // ---- Coming up ----
 const up = L.upcomingBills(d0.recurring, TODAY);
 assert.equal(up.length, 1); // only items with a due date
-assert.deepEqual(up[0], { id: 's1', name: 'Netflix', cost: 19, category: 'Fun', due: '2026-11-15' });
+assert.deepEqual(up[0], { id: 's1', name: 'Netflix', cost: 19, category: 'Fun', autoLog: false, due: '2026-11-15' });
 
 // ---- Sync: a refused upload is marked as not sent ----
 const state = (txs, theme = 'system') => S.splitData({ budgets: [], settings: { theme }, transactions: txs });

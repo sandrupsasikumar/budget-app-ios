@@ -6,7 +6,7 @@ import { isWeb, isIos, isInstalledWebApp } from '../platform';
 import { exportBackup } from '../dataio';
 import {
   dashboard, yearTable, heatmap, monthSummary, trend, categoryBreakdown, upcomingBills,
-  money, percent, MONTHS, todayString, txTitle, dueLabel, daysBetween,
+  money, percent, MONTHS, todayString, txTitle, dueLabel, daysBetween, dayLabel,
 } from '../logic';
 
 export function MonthNav({ period, setPeriod }) {
@@ -78,7 +78,11 @@ function Summary({ data, period, d, today }) {
 function LeftToSpend({ d, onOpenCategory }) {
   const c = useTheme();
   const [showAll, setShowAll] = useState(false);
-  const rows = showAll ? d.rows : d.rows.filter((r) => r.budget > 0 || r.actual > 0);
+  // Unused: nothing spent in it this month. One that is already over (overspending carried in
+  // by rollover) still shows, because it needs attention.
+  const unused = (r) => r.actual === 0 && r.available >= 0;
+  const hidden = d.rows.filter(unused).length;
+  const rows = showAll ? d.rows : d.rows.filter((r) => !unused(r));
   return (
     <Card>
       <H sub={d.daysLeft > 0 ? 'What is left in each category. Tap one to see its transactions.' : 'How each category finished. Tap one to see its transactions.'}
@@ -111,9 +115,15 @@ function LeftToSpend({ d, onOpenCategory }) {
           </Pressable>
         );
       })}
-      <Pressable onPress={() => setShowAll((v) => !v)} style={{ paddingTop: 10 }}>
-        <T size={13} color={c.accent} weight="700">{showAll ? 'Hide empty categories' : 'Show all categories'}</T>
-      </Pressable>
+      {rows.length === 0 ? <T size={13} muted style={{ paddingVertical: 6 }}>Nothing spent yet this month.</T> : null}
+      {hidden > 0 ? (
+        <Pressable onPress={() => setShowAll((v) => !v)} accessibilityRole="button" hitSlop={8}
+          style={{ paddingTop: 10, borderTopWidth: rows.length ? 1 : 0, borderTopColor: c.line }}>
+          <T size={13} color={c.accent} weight="700">
+            {showAll ? 'Hide unused categories' : `Show ${hidden} unused ${hidden === 1 ? 'category' : 'categories'}`}
+          </T>
+        </Pressable>
+      ) : null}
     </Card>
   );
 }
@@ -138,7 +148,14 @@ function Upcoming({ data, onLogBill, today }) {
               </T>
             </View>
             <T weight="700">{money(b.cost)}</T>
-            <Btn title="Log" kind="soft" onPress={() => onLogBill(b)} style={{ paddingVertical: 6, paddingHorizontal: 12 }} />
+            {b.autoLog ? (
+              <Row style={{ gap: 4, paddingHorizontal: 6 }} accessibilityLabel="Logs automatically">
+                <Icon name="repeat" size={14} color={c.accent} />
+                <T size={12} color={c.accent} weight="700">Auto</T>
+              </Row>
+            ) : (
+              <Btn title="Log" kind="soft" onPress={() => onLogBill(b)} style={{ paddingVertical: 6, paddingHorizontal: 12 }} />
+            )}
           </Row>
         );
       })}
@@ -327,10 +344,44 @@ function BackupNudge({ data, update, synced, today }) {
   );
 }
 
+// Payments that subscriptions and bills logged by themselves since the app opened.
+// ids: their transaction ids. onEdit(t): open one. onDismiss: hide the note.
+function AutoLogged({ data, ids, onEdit, onDismiss }) {
+  const c = useTheme();
+  const list = ids.map((id) => data.transactions.find((t) => t.id === id)).filter(Boolean);
+  if (!list.length) return null;
+  const total = list.reduce((a, t) => a + t.amount, 0);
+  return (
+    <Card style={{ backgroundColor: c.accentSoft, borderColor: c.accentSoft, gap: 6 }}>
+      <Row style={{ gap: 8 }}>
+        <Icon name="repeat" size={20} color={c.accent} />
+        <T weight="700" style={{ flex: 1 }}>
+          {list.length === 1 ? `Logged ${list[0].store} ${money(list[0].amount)} automatically` : `Logged ${list.length} payments automatically, ${money(total)}`}
+        </T>
+        <Pressable accessibilityLabel="Dismiss" hitSlop={10} onPress={onDismiss}>
+          <Icon name="close" size={20} color={c.muted} />
+        </Pressable>
+      </Row>
+      {list.map((t) => (
+        <Pressable key={t.id} onPress={() => onEdit(t)} accessibilityRole="button" accessibilityLabel={`${t.store}, ${money(t.amount)}, ${dayLabel(t.date)}. Edit`}
+          style={({ pressed }) => ({ flexDirection: 'row', alignItems: 'center', gap: 8, paddingVertical: 4, opacity: pressed ? 0.6 : 1 })}>
+          <T size={13} style={{ flex: 1 }} numberOfLines={1}>{t.store}  <T size={12} muted>{dayLabel(t.date)}  ·  {t.category}</T></T>
+          <T size={13} weight="700">{money(t.amount)}</T>
+          <Icon name="chevron-forward" size={14} color={c.muted} />
+        </Pressable>
+      ))}
+      <T size={12} muted>Tap one to change the amount or delete it. Deleted ones are not added again.</T>
+    </Card>
+  );
+}
+
 // onOpenCategory(name): show that category on the Activity tab.
 // onLogBill(bill): open the Add screen filled in with that subscription or bill.
 // today: 'YYYY-MM-DD', kept current by the app state even if the app stays open past midnight.
-export default function Dashboard({ data, period, setPeriod, today = todayString(), update, synced, onOpenCategory, onLogBill }) {
+// autoLogged, onEditTx, onDismissAutoLogged: see AutoLogged.
+export default function Dashboard({
+  data, period, setPeriod, today = todayString(), update, synced, onOpenCategory, onLogBill, autoLogged = [], onEditTx, onDismissAutoLogged,
+}) {
   const c = useTheme();
   const d = useMemo(() => dashboard(data, period.year, period.month, today), [data, period, today]);
   const [view, setView] = useState('month');
@@ -338,6 +389,7 @@ export default function Dashboard({ data, period, setPeriod, today = todayString
   return (
     <Screen>
       <InstallHint />
+      <AutoLogged data={data} ids={autoLogged} onEdit={onEditTx} onDismiss={onDismissAutoLogged} />
       <Welcome data={data} />
       <BackupNudge data={data} update={update} synced={synced} today={today} />
       <MonthNav period={period} setPeriod={setPeriod} />

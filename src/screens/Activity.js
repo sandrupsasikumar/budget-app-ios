@@ -70,6 +70,7 @@ export default function Activity({ data, period, setPeriod, onEdit, category = '
                     <T weight="600" numberOfLines={1} style={{ flexShrink: 1 }}>{txTitle(t)}</T>
                     {t.receipt ? <Icon name="attach" size={15} color={c.muted} accessibilityLabel="Has receipt" /> : null}
                     {t.split ? <Icon name="people-outline" size={15} color={c.muted} accessibilityLabel="Split bill" /> : null}
+                    {t.auto ? <Icon name="repeat" size={15} color={c.muted} accessibilityLabel="Logged automatically" /> : null}
                   </Row>
                   <T size={12} muted numberOfLines={1}>
                     {[t.amount < 0 ? 'Refund' : null, t.category, t.method, t.store && t.description ? t.description : null, t.split ? `your share of ${money(t.split.total)}` : null].filter(Boolean).join('  ·  ')}

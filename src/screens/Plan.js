@@ -1,12 +1,12 @@
 import React, { useState } from 'react';
 import { View, Pressable } from 'react-native';
-import { Card, H, Btn, Chip, ChipRow, Field, Label, Screen, T, Row, Icon, Bar, useNumberText } from '../ui';
+import { Card, H, Btn, Chip, ChipRow, Field, Label, Screen, T, Row, Icon, Bar, Toggle, useNumberText } from '../ui';
 import { useTheme } from '../theme';
-import { isWeb, confirmAction } from '../platform';
+import { isWeb, confirmAction, say } from '../platform';
 import DateField from '../DateField';
 import {
   money, perYear, share, planSummary, MONTHS, goalStatus, nextDue, dueLabel, dayLabel, isValidDate, newId, todayString,
-  parseAmount, round2, trackerTotal,
+  parseAmount, round2, trackerTotal, autoLogProblem, autoLogStart,
 } from '../logic';
 
 // List edits are functions of the latest list, matched by id, so an edit can never land on the
@@ -121,14 +121,26 @@ function Goals({ goals, today, onEdit }) {
 
 // ---------- Subscriptions and bills ----------
 
+// Applies an edit to a subscription or bill. Automatic logging never reaches back in time:
+// whenever it starts (switched on, a new due date, or the due date or category it was missing
+// filled in again), it begins with the next due date.
+function withAuto(cur, patch, today) {
+  const next = { ...cur, ...patch };
+  // A new due date starts a new schedule, so earlier payments no longer count against it.
+  if ('dueDate' in patch) next.paidThrough = '';
+  const starting = next.autoLog && !autoLogProblem(next) && (!cur.autoLog || !!autoLogProblem(cur) || 'dueDate' in patch);
+  return starting ? { ...next, paidThrough: autoLogStart(next, today) } : next;
+}
+
 // One line per item; tap it to open the editor underneath.
-// onEdit(fn(items) => items). categories: budget category names. onLog(item): record a payment of it as an expense.
-function CostList({ title, items, onEdit, remindersOn, categories, onLog, today }) {
+// onEdit(fn(items) => items). categories: budget category names. methods: payment methods.
+// onLog(item): record a payment of it as an expense.
+function CostList({ title, items, onEdit, remindersOn, categories, methods, onLog, today }) {
   const c = useTheme();
   const [open, setOpen] = useState(null);
-  const set = (id, patch) => onEdit(patchById(id, patch));
+  const set = (id, patch) => onEdit(patchById(id, (cur) => withAuto(cur, patch, today)));
   const add = () => {
-    const item = { id: newId(), name: '', cost: 0, frequency: 'Monthly', dueDate: '', remind: true, category: '', paidThrough: '' };
+    const item = { id: newId(), name: '', cost: 0, frequency: 'Monthly', dueDate: '', remind: true, category: '', paidThrough: '', autoLog: false, method: '' };
     onEdit((list) => [...list, item]);
     setOpen(item.id);
   };
@@ -145,7 +157,9 @@ function CostList({ title, items, onEdit, remindersOn, categories, onLog, today 
         const due = nextDue(x, today);
         const isOpen = open === x.id;
         const paid = x.paidThrough && isValidDate(x.paidThrough) ? `paid ${dayLabel(x.paidThrough, today).replace(/^(Today|Tomorrow|Yesterday)$/, (w) => w.toLowerCase())}` : null;
-        const facts = [x.frequency, x.category || null, due ? `due ${dueLabel(due, today).replace(/^(Today|Tomorrow|Yesterday)$/, (w) => w.toLowerCase())}` : paid].filter(Boolean).join('  ·  ');
+        const problem = autoLogProblem(x);
+        const auto = !!x.autoLog && !problem;
+        const facts = [x.frequency, x.category || null, due ? `due ${dueLabel(due, today).replace(/^(Today|Tomorrow|Yesterday)$/, (w) => w.toLowerCase())}` : paid, auto ? 'logs itself' : null].filter(Boolean).join('  ·  ');
         return (
           <View key={x.id} style={{ borderTopWidth: 1, borderTopColor: c.line }}>
             <Pressable onPress={() => setOpen(isOpen ? null : x.id)} accessibilityRole="button" accessibilityState={{ expanded: isOpen }}
@@ -153,7 +167,10 @@ function CostList({ title, items, onEdit, remindersOn, categories, onLog, today 
               style={{ paddingVertical: 10, flexDirection: 'row', alignItems: 'center', gap: 8 }}>
               <Icon name={isOpen ? 'chevron-down' : 'chevron-forward'} size={16} color={c.muted} />
               <View style={{ flex: 1 }}>
-                <T weight="600" numberOfLines={1} color={x.name ? c.text : c.muted}>{x.name || 'New item'}</T>
+                <Row style={{ gap: 6 }}>
+                  <T weight="600" numberOfLines={1} color={x.name ? c.text : c.muted} style={{ flexShrink: 1 }}>{x.name || 'New item'}</T>
+                  {auto ? <Icon name="repeat" size={14} color={c.accent} accessibilityLabel="Logs automatically" /> : null}
+                </Row>
                 <T size={12} muted numberOfLines={1}>{facts}</T>
               </View>
               <View style={{ alignItems: 'flex-end' }}>
@@ -177,11 +194,28 @@ function CostList({ title, items, onEdit, remindersOn, categories, onLog, today 
                   </ChipRow>
                 </View>
                 <Row style={{ gap: 8, alignItems: 'flex-end' }}>
-                  {/* A new due date starts a new schedule, so earlier payments no longer count against it. */}
                   <DateField style={{ flex: 1 }} label="Due date (optional)" optional value={x.dueDate || ''}
-                    onChange={(v) => set(x.id, { dueDate: v, paidThrough: '' })} accessibilityLabel={`${x.name} due date`} />
+                    onChange={(v) => set(x.id, { dueDate: v })} accessibilityLabel={`${x.name} due date`} />
                   {!isWeb && <Chip label="Remind" icon="notifications-outline" active={!!x.remind} onPress={() => set(x.id, { remind: !x.remind })} />}
                 </Row>
+                <View style={{ gap: 6 }}>
+                  <Toggle label="Log automatically" value={!!x.autoLog}
+                    sub={x.autoLog && problem ? `Paused. ${problem}`
+                      : x.autoLog ? `Added to Activity on each due date, from ${due ? dueLabel(due, today).replace(/^(Today|Tomorrow)$/, (w) => w.toLowerCase()) : 'the next one'} on. If the app is closed then, it is added the next time you open it.`
+                        : 'Add it to Activity by itself on each due date, instead of tapping Log a payment.'}
+                    onChange={(v) => {
+                      if (v && problem) { say('Almost ready', `${problem} Automatic logging needs a name, a due date and a budget category.`); return; }
+                      set(x.id, { autoLog: v });
+                    }} />
+                  {x.autoLog ? (
+                    <View>
+                      <Label>Paid with</Label>
+                      <ChipRow>
+                        {methods.map((m) => <Chip key={m} label={m} active={x.method === m} onPress={() => set(x.id, { method: x.method === m ? '' : m })} />)}
+                      </ChipRow>
+                    </View>
+                  ) : null}
+                </View>
                 <Row style={{ gap: 8 }}>
                   <Btn style={{ flex: 1 }} title="Log a payment" icon="add-circle-outline" kind="soft" disabled={!(x.name || '').trim()} onPress={() => onLog(x)} />
                   <Btn title="Remove" kind="ghost" icon="trash-outline" onPress={() => remove(x)} />
@@ -337,9 +371,9 @@ export default function Plan({ data, update, onLog, today = todayString() }) {
       </Card>
 
       <CostList title="Subscriptions" items={r.subscriptions} onEdit={editList('subscriptions')} remindersOn={data.settings.billReminders}
-        categories={categories} onLog={onLog} today={today} />
+        categories={categories} methods={data.methods} onLog={onLog} today={today} />
       <CostList title="Annual bills" items={r.bills} onEdit={editList('bills')} remindersOn={data.settings.billReminders}
-        categories={categories} onLog={onLog} today={today} />
+        categories={categories} methods={data.methods} onLog={onLog} today={today} />
       <ShareList title="Gifts and birthdays" groupLabel="Person" items={r.gifts} onEdit={editList('gifts')} />
       <ShareList title="Trips and outings" groupLabel="Trip" items={r.trips} onEdit={editList('trips')} />
       <Trackers trackers={r.trackers} onEdit={editList('trackers')} />

@@ -3,10 +3,14 @@
   "compilerOptions": {
     "allowJs": true,
     "checkJs": false,
-    // Files marked // @ts-check (logic.js, sync.js) are type checked. Plain JS has no type
-    // annotations on most parameters, so an untyped parameter is allowed rather than an error.
     "noImplicitAny": false,
-    "paths": { "@/*": ["./src/*"] }
+    "paths": {
+      "@/*": [
+        "./src/*"
+      ]
+    }
   },
-  "include": ["src/**/*", "expo-env.d.ts"]
+  "include": [
+    "src/**/*"
+  ]
 }

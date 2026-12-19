@@ -5,11 +5,13 @@
 /**
  * @typedef {{ id: string, date: string, category: string, amount: number, description: string,
  *   method: string, notes: string, store: string, split: { total: number, people: number } | null,
- *   receipt: string | null }} Transaction
+ *   receipt: string | null, auto?: string }} Transaction
+ *   auto: the subscription or bill id, when it was logged automatically.
  *   amount: positive for spending and income, negative for a refund.
  * @typedef {{ category: string, monthly: number, type: string, notes: string, rollover: boolean }} Budget
  * @typedef {{ id: string, name: string, cost: number, frequency: string, dueDate: string, remind: boolean,
- *   category: string, paidThrough: string }} Bill
+ *   category: string, paidThrough: string, autoLog: boolean, method: string }} Bill
+ *   autoLog: log each payment as a transaction by itself on its due date. method: paid with (for autoLog).
  * @typedef {{ id: string, group: string, item?: string, cost: number, people: number }} SharedCost
  * @typedef {{ id: string, name: string, months: number[] }} Tracker
  * @typedef {{ subscriptions: Bill[], bills: Bill[], gifts: SharedCost[], trips: SharedCost[], trackers: Tracker[] }} Recurring
@@ -410,7 +412,9 @@ export function migrate(data) {
     ...(d.settings || {}),
   };
   const r = d.recurring && typeof d.recurring === 'object' ? d.recurring : {};
-  const withDue = (x) => ({ name: '', cost: 0, frequency: 'Monthly', dueDate: '', remind: false, category: '', paidThrough: '', ...x });
+  const withDue = (x) => ({
+    name: '', cost: 0, frequency: 'Monthly', dueDate: '', remind: false, category: '', paidThrough: '', autoLog: false, method: '', ...x,
+  });
   // Every list item gets a stable id, so edits and deletes reach the right one even if the list
   // changes underneath (a sync from another device) between the tap and the save.
   const withId = (x) => ({ ...x, id: x.id || newId() });
@@ -612,6 +616,81 @@ export function setPaidThrough(recurring, id, paidThrough) {
   return { ...recurring, subscriptions: recurring.subscriptions.map(set), bills: recurring.bills.map(set) };
 }
 
+// ---- Logging subscriptions and bills automatically ----
+
+const stepOf = (item) => (item.frequency === 'Monthly' ? 1 : item.frequency === 'Annually' ? 12 : 0);
+
+// What an item needs before it can log itself: a name, a due date and a budget category.
+/** @param {Bill} item @returns {string | null} */
+export function autoLogProblem(item) {
+  if (!String(item.name || '').trim()) return 'Give it a name first.';
+  if (!isValidDate(item.dueDate)) return 'Add a due date first.';
+  if (!item.category) return 'Pick a budget category first.';
+  return null;
+}
+
+// paidThrough to use when automatic logging starts (switched on, or the due date changed):
+// the due date just before the next one, so nothing from the past is logged, and the next due
+// date (today included) is.
+/** @param {Bill} item @param {string} [today] @returns {string} */
+export function autoLogStart(item, today = todayString()) {
+  const next = nextDue({ ...item, paidThrough: '' }, today);
+  const step = stepOf(item);
+  const before = next && step && next > item.dueDate && addMonths(next, -step) >= item.dueDate ? addMonths(next, -step) : '';
+  // A payment already logged by hand is not logged again.
+  const paid = isValidDate(item.paidThrough) ? item.paidThrough : '';
+  return paid > before ? paid : before;
+}
+
+// The cloud document name of an automatic payment. The same on every device, so two devices
+// logging the same payment save one transaction, not two.
+export const autoTxId = (itemId, due) => `auto-${itemId}-${due}`;
+
+const MAX_CATCH_UP = 24; // payments per item in one go, if the app has not been opened for a long time
+
+// Every payment that has come due (on or before today) for items set to log automatically and
+// is not logged yet. Returns the transactions to add (oldest first) and the recurring lists with
+// paidThrough moved on. A payment already in the list (synced from another device, or deleted
+// and then restored) is not added twice.
+/** @param {Data} data @param {string} [today] @returns {{ transactions: Transaction[], recurring: Recurring }} */
+export function autoLogDue(data, today = todayString()) {
+  const have = new Set(data.transactions.map((t) => t.id));
+  /** @type {Transaction[]} */
+  const added = [];
+  const logItem = (/** @type {Bill} */ item) => {
+    if (!item.autoLog || autoLogProblem(item)) return item;
+    const step = stepOf(item);
+    const paid = isValidDate(item.paidThrough) ? item.paidThrough : '';
+    let last = paid;
+    for (let k = 0, n = 0; n < MAX_CATCH_UP; k += 1) {
+      const due = step ? addMonths(item.dueDate, step * k) : item.dueDate;
+      if (due > today) break;
+      if (!paid || due > paid) {
+        const id = autoTxId(item.id, due);
+        if (!have.has(id)) {
+          added.push({
+            id, date: due, store: item.name.trim(), description: '', category: item.category, amount: round2(Number(item.cost) || 0),
+            method: item.method || '', notes: 'Logged automatically', split: null, receipt: null, auto: item.id,
+          });
+          have.add(id);
+        }
+        last = due;
+        n += 1;
+      }
+      if (!step) break;
+    }
+    return last === paid ? item : { ...item, paidThrough: last };
+  };
+  const r = data.recurring;
+  const subscriptions = r.subscriptions.map(logItem);
+  const bills = r.bills.map(logItem);
+  const changed = subscriptions.some((x, i) => x !== r.subscriptions[i]) || bills.some((x, i) => x !== r.bills[i]);
+  return {
+    transactions: added.sort((a, b) => (a.date < b.date ? -1 : a.date > b.date ? 1 : 0)),
+    recurring: changed ? { ...r, subscriptions, bills } : r,
+  };
+}
+
 // Reminder dates (local 9am, N days before each due date) for the next 60 days.
 /** @param {Recurring} recurring @param {number} daysBefore @param {string} [today] @param {number} [horizonDays] */
 export function upcomingReminders(recurring, daysBefore, today = todayString(), horizonDays = 60) {
@@ -637,7 +716,7 @@ export function upcomingReminders(recurring, daysBefore, today = todayString(), 
 export function upcomingBills(recurring, today = todayString(), limit = 5) {
   return [...recurring.subscriptions, ...recurring.bills]
     .filter((i) => i.name && i.dueDate)
-    .map((i) => ({ id: i.id, name: i.name, cost: i.cost, category: i.category || '', due: nextDue(i, today) }))
+    .map((i) => ({ id: i.id, name: i.name, cost: i.cost, category: i.category || '', autoLog: !!i.autoLog && !autoLogProblem(i), due: nextDue(i, today) }))
     .filter((i) => i.due)
     .sort((a, b) => (String(a.due) < String(b.due) ? -1 : 1))
     .slice(0, limit);
