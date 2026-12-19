@@ -1,7 +1,8 @@
 import React, { useEffect, useRef } from 'react';
-import { router, useLocalSearchParams } from 'expo-router';
+import { router, Stack, useLocalSearchParams } from 'expo-router';
 import AddEdit from '../../screens/AddEdit';
 import { useData } from '../../state';
+import { INCOME } from '../../logic';
 
 export default function EditScreen() {
   const { id } = useLocalSearchParams();
@@ -18,5 +19,11 @@ export default function EditScreen() {
   useEffect(() => { if (!existing) done(); }, [existing]);
   if (!existing) return null;
 
-  return <AddEdit key={existing.id} data={data} existing={existing} onSave={saveTx} onDelete={delTx} onDone={done} />;
+  const title = existing.category === INCOME ? 'Edit income' : existing.amount < 0 ? 'Edit refund' : 'Edit expense';
+  return (
+    <>
+      <Stack.Screen options={{ title }} />
+      <AddEdit key={existing.id} data={data} existing={existing} onSave={saveTx} onDelete={delTx} onDone={done} />
+    </>
+  );
 }

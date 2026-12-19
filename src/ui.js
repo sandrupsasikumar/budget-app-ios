@@ -134,11 +134,6 @@ export function Row({ children, style }) {
   return <View style={[{ flexDirection: 'row', alignItems: 'center' }, style]}>{children}</View>;
 }
 
-export function Divider() {
-  const c = useTheme();
-  return <View style={{ height: 1, backgroundColor: c.line, marginVertical: 8 }} />;
-}
-
 export function Screen({ children }) {
   return (
     <ScrollView style={{ flex: 1 }} contentContainerStyle={{ padding: 16, paddingBottom: 40, gap: 12 }} keyboardShouldPersistTaps="handled"

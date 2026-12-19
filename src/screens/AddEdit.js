@@ -4,7 +4,7 @@ import { Card, Btn, Chip, ChipRow, Field, Label, Screen, T, Row, Icon, Toggle } 
 import { useTheme } from '../theme';
 import {
   INCOME, isValidDate, newId, shiftDate, todayString, money, storeIndex, storeSuggestions,
-  recentTemplates, splitShare, txTitle, lastMethod,
+  recentTemplates, splitShare, txTitle, lastMethod, parseAmount,
 } from '../logic';
 import { pickReceipt, deleteReceipt, useReceiptUri } from '../receipts';
 import { say, confirmAction } from '../platform';
@@ -13,12 +13,15 @@ import DateField from '../DateField';
 
 const METHOD_ICONS = { 'Credit Card': 'card-outline', 'Debit Card': 'card-outline', Cash: 'cash-outline', 'Bank Transfer': 'swap-horizontal-outline', Other: 'ellipsis-horizontal' };
 
+const ELSEWHERE = 'This photo is on the device that took it. Photos are not synced.';
+
 export function ReceiptViewer({ uri: ref, onClose }) {
   const uri = useReceiptUri(ref);
   return (
     <Modal visible={!!ref} transparent animationType="fade" onRequestClose={onClose}>
       <Pressable onPress={onClose} style={{ flex: 1, backgroundColor: 'rgba(0,0,0,0.92)', alignItems: 'center', justifyContent: 'center', padding: 16 }}>
         {uri ? <Image source={{ uri }} style={{ width: '100%', height: '85%' }} resizeMode="contain" accessibilityLabel="Receipt photo" /> : null}
+        {uri === null ? <Text style={{ color: '#fff', textAlign: 'center' }}>{ELSEWHERE}</Text> : null}
         <Text style={{ color: '#fff', marginTop: 12 }}>Tap anywhere to close</Text>
       </Pressable>
     </Modal>
@@ -28,9 +31,13 @@ export function ReceiptViewer({ uri: ref, onClose }) {
 function Thumb({ refId }) {
   const c = useTheme();
   const uri = useReceiptUri(refId);
-  return uri
-    ? <Image source={{ uri }} style={{ width: 64, height: 64, borderRadius: 10, backgroundColor: c.track, borderWidth: 1, borderColor: c.line }} accessibilityLabel="Receipt thumbnail" />
-    : <View style={{ width: 64, height: 64, borderRadius: 10, backgroundColor: c.track }} />;
+  if (uri) return <Image source={{ uri }} style={{ width: 64, height: 64, borderRadius: 10, backgroundColor: c.track, borderWidth: 1, borderColor: c.line }} accessibilityLabel="Receipt thumbnail" />;
+  return (
+    <View style={{ width: 64, height: 64, borderRadius: 10, backgroundColor: c.track, alignItems: 'center', justifyContent: 'center' }}
+      accessibilityLabel={uri === null ? 'Receipt photo is on another device' : undefined}>
+      {uri === null ? <Icon name="phone-portrait-outline" size={22} color={c.muted} /> : null}
+    </View>
+  );
 }
 
 // template: { store, amount, category } to start a new expense from (a bill being logged).
@@ -41,7 +48,9 @@ export default function AddEdit({ data, existing, template, onSave, onDelete, on
   // Keep showing a category this transaction already has, even if it is no longer in the budget.
   const cats = existing?.category && !budgetCats.includes(existing.category) ? [...budgetCats, existing.category] : budgetCats;
   const [date, setDate] = useState(existing?.date || todayString());
-  const [amount, setAmount] = useState(existing ? String(existing.amount) : template?.amount > 0 ? String(template.amount) : '');
+  const [amount, setAmount] = useState(existing ? String(Math.abs(existing.amount)) : template?.amount > 0 ? String(template.amount) : '');
+  // A refund or return is stored as a negative amount in its spending category.
+  const [refund, setRefund] = useState(!!existing && existing.amount < 0);
   const [splitOn, setSplitOn] = useState(!!existing?.split);
   const [splitTotal, setSplitTotal] = useState(existing?.split ? String(existing.split.total) : '');
   const [splitPeople, setSplitPeople] = useState(existing?.split ? String(existing.split.people) : '2');
@@ -66,9 +75,11 @@ export default function AddEdit({ data, existing, template, onSave, onDelete, on
   const suggestions = storeFocus ? storeSuggestions(index, store) : [];
   const recents = useMemo(() => (existing ? [] : recentTemplates(data.transactions)), [data.transactions, existing]);
 
-  const total = parseFloat(String(splitTotal).replace(/[$,]/g, ''));
+  const total = parseAmount(splitTotal);
   const people = parseInt(splitPeople, 10);
-  const amt = splitOn ? (Number.isNaN(total) ? NaN : splitShare(total, people > 0 ? people : 1)) : parseFloat(amount.replace(/[$,]/g, ''));
+  const amt = splitOn ? (Number.isNaN(total) ? NaN : splitShare(total, people > 0 ? people : 1)) : parseAmount(amount);
+  const isRefund = refund && category !== INCOME;
+  const kind = isRefund ? 'refund' : category === INCOME ? 'income' : 'expense';
 
   const problem = Number.isNaN(amt) || amt <= 0 ? 'Enter an amount above 0'
     : !category ? 'Pick a category'
@@ -94,12 +105,13 @@ export default function AddEdit({ data, existing, template, onSave, onDelete, on
       setSplitOn(false);
     }
     setAmount(String(t.amount));
+    setRefund(false);
     setDate(todayString());
     setBanner(null);
   };
 
   const reset = () => {
-    setAmount(''); setDescription(''); setNotes(''); setCategory(''); setStore('');
+    setAmount(''); setDescription(''); setNotes(''); setCategory(''); setStore(''); setRefund(false);
     setReceipt(null); setSplitOn(false); setSplitTotal(''); setSplitPeople('2');
     setDraftId(newId());
   };
@@ -108,13 +120,13 @@ export default function AddEdit({ data, existing, template, onSave, onDelete, on
     if (problem) return;
     const tx = {
       id: existing?.id || draftId, date, store: store.trim(), description: description.trim(), category,
-      amount: Math.round(amt * 100) / 100, method, notes: notes.trim(), receipt,
+      amount: (isRefund ? -1 : 1) * Math.round(amt * 100) / 100, method, notes: notes.trim(), receipt,
       split: splitOn ? { total: Math.round(total * 100) / 100, people: people > 0 ? people : 1 } : null,
     };
     if (existing?.receipt && existing.receipt !== receipt) deleteReceipt(existing.receipt);
     const alert = onSave(tx);
     if (existing) { onDone && onDone(); return; }
-    setBanner({ text: `Saved ${money(tx.amount)} to ${tx.category}`, alert, tx });
+    setBanner({ text: isRefund ? `Saved a ${money(-tx.amount)} refund to ${tx.category}` : `Saved ${money(tx.amount)} to ${tx.category}`, alert, tx });
     reset();
   };
 
@@ -125,7 +137,8 @@ export default function AddEdit({ data, existing, template, onSave, onDelete, on
     setDraftId(tx.id);
     setDate(tx.date); setStore(tx.store); setDescription(tx.description); setCategory(tx.category);
     setMethod(tx.method); setNotes(tx.notes); setReceipt(tx.receipt);
-    setAmount(String(tx.amount));
+    setAmount(String(Math.abs(tx.amount)));
+    setRefund(tx.amount < 0);
     setSplitOn(!!tx.split);
     if (tx.split) { setSplitTotal(String(tx.split.total)); setSplitPeople(String(tx.split.people)); }
     setBanner({ text: 'Taken back. Change it and add it again, or leave it out.', alert: null });
@@ -193,6 +206,9 @@ export default function AddEdit({ data, existing, template, onSave, onDelete, on
         )}
         <Toggle label="Split with others" sub="Enter the full bill and save only your share" value={splitOn}
           onChange={(v) => { setSplitOn(v); if (v && amount) setSplitTotal(amount); }} />
+        {category !== INCOME ? (
+          <Toggle label="Refund or return" sub="Money back. It takes the amount off this category's spending." value={refund} onChange={setRefund} />
+        ) : null}
 
         <View style={{ zIndex: 2 }}>
           <Field label="Store" value={store} onChangeText={(v) => { setStore(v); setStoreFocus(true); }} placeholder="e.g. Coles"
@@ -241,7 +257,7 @@ export default function AddEdit({ data, existing, template, onSave, onDelete, on
         <View>
           <Label>Receipt</Label>
           {receipt ? (
-            <Row style={{ gap: 12 }}>
+            <Row style={{ gap: 12, flexWrap: 'wrap' }}>
               <Pressable onPress={() => setViewing(receipt)} accessibilityLabel="View receipt">
                 <Thumb refId={receipt} />
               </Pressable>
@@ -257,7 +273,7 @@ export default function AddEdit({ data, existing, template, onSave, onDelete, on
         </View>
 
         {problem && (amount !== '' || splitTotal !== '' || category !== '') ? <T size={13} color={c.bad}>{problem}</T> : null}
-        <Btn title={existing ? 'Save changes' : `Add ${Number.isNaN(amt) || !amt ? 'expense' : money(amt)}`} onPress={save} disabled={!!problem} />
+        <Btn title={existing ? 'Save changes' : `Add ${Number.isNaN(amt) || !amt ? kind : isRefund ? `${money(amt)} refund` : money(amt)}`} onPress={save} disabled={!!problem} />
         {existing && <Btn title="Delete" kind="danger" icon="trash-outline" onPress={confirmDelete} />}
         {existing && <Btn title="Cancel" kind="ghost" onPress={onDone} />}
       </Card>

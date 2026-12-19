@@ -72,11 +72,11 @@ export default function Activity({ data, period, setPeriod, onEdit, category = '
                     {t.split ? <Icon name="people-outline" size={15} color={c.muted} accessibilityLabel="Split bill" /> : null}
                   </Row>
                   <T size={12} muted numberOfLines={1}>
-                    {[t.category, t.method, t.store && t.description ? t.description : null, t.split ? `your share of ${money(t.split.total)}` : null].filter(Boolean).join('  ·  ')}
+                    {[t.amount < 0 ? 'Refund' : null, t.category, t.method, t.store && t.description ? t.description : null, t.split ? `your share of ${money(t.split.total)}` : null].filter(Boolean).join('  ·  ')}
                   </T>
                 </View>
-                <T weight="700" color={t.category === INCOME ? c.good : t.amount === 0 ? c.warn : c.text}>
-                  {t.category === INCOME ? '+' : ''}{money(t.amount)}
+                <T weight="700" color={t.category === INCOME || t.amount < 0 ? c.good : t.amount === 0 ? c.warn : c.text}>
+                  {t.category === INCOME || t.amount < 0 ? '+' : ''}{money(Math.abs(t.amount))}
                 </T>
               </Pressable>
             ))}

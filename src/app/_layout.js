@@ -32,7 +32,7 @@ function RootNavigator() {
         }}>
           <Stack.Protected guard={!needsSignIn}>
             <Stack.Screen name="(tabs)" options={{ headerShown: false }} />
-            <Stack.Screen name="edit/[id]" options={{ title: 'Edit expense', headerBackTitle: 'Back' }} />
+            <Stack.Screen name="edit/[id]" options={{ title: 'Edit', headerBackTitle: 'Back' }} />
           </Stack.Protected>
           <Stack.Protected guard={needsSignIn}>
             <Stack.Screen name="sign-in" options={{ headerShown: false }} />

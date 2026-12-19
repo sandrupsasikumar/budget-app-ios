@@ -1,12 +1,14 @@
 import React, { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState } from 'react';
 import { AppState } from 'react-native';
 import AsyncStorage from '@react-native-async-storage/async-storage';
+import * as Network from 'expo-network';
 import { loadData, saveData, freshData } from './storage';
-import { budgetAlert, migrate } from './logic';
+import { budgetAlert, migrate, todayString } from './logic';
 import { sendBudgetAlert, rescheduleBillReminders } from './notify';
 import { requestPersistentStorage, isWeb } from './platform';
+import { cleanupReceipts } from './receipts';
 import { cloudAvailable, watchAuth, watchUserData, writeChanges, signInEmail, createAccount, signOutCloud } from './cloud';
-import { splitData, joinData, diff, merge, firstSync, deepEqual, unsend } from './sync';
+import { splitData, joinData, diff, deepEqual, unsend, remoteUpdate, confirmedBase } from './sync';
 
 // App wide data store. The phone copy (AsyncStorage) is always kept so the app opens
 // instantly and works offline. When signed in, changes also sync to Firestore.
@@ -16,9 +18,12 @@ DataContext.displayName = 'DataContext';
 export const useData = () => useContext(DataContext);
 
 const MODE_KEY = 'budget-account-mode'; // 'local' once the person chooses phone-only
-const BASE_KEY = 'budget-sync-base'; // { uid, base }: last state known to be in the cloud
+const BASE_KEY = 'budget-sync-base'; // { uid, base }: last state the cloud has confirmed
+const COMBINE_KEY = 'budget-combine-on-sign-in'; // '1': add this device's data to the account's on first sync
 const SAVE_DELAY = 600;
 const SYNC_DELAY = 1200;
+
+const periodOf = (day) => ({ year: Number(day.slice(0, 4)), month: Number(day.slice(5, 7)) });
 
 export function DataProvider({ children }) {
   const [data, setDataState] = useState(null);
@@ -32,16 +37,19 @@ export function DataProvider({ children }) {
   const [activityCategory, setActivityCategory] = useState('All'); // filter on the Activity tab
   const [draft, setDraft] = useState(null); // values for the Add screen to start from
   const [reminderCount, setReminderCount] = useState(0);
-  const now = new Date();
-  const [period, setPeriod] = useState({ year: now.getFullYear(), month: now.getMonth() + 1 });
+  const [today, setToday] = useState(todayString);
+  const [period, setPeriod] = useState(() => periodOf(todayString()));
 
   const dataRef = useRef(null);
-  const baseRef = useRef(null); // { uid, base } or null
+  const baseRef = useRef(null); // { uid, base } or null. In memory this includes uploads still in flight.
+  const inflight = useRef([]); // [{ uid, before, changes }] uploads the cloud has not confirmed, oldest first
+  const combineRef = useRef(false);
   const remoteRef = useRef({ meta: undefined, tx: undefined });
   const userRef = useRef(null);
   const saveTimer = useRef(null);
   const syncTimer = useRef(null);
-  const pendingWrites = useRef(0);
+  const todayRef = useRef(today);
+  const onlineRef = useRef(online);
   const writeFailed = useRef(null); // error code while the last upload failed
   const listenFailed = useRef(null); // error code while listening to the cloud has stopped
 
@@ -57,23 +65,32 @@ export function DataProvider({ children }) {
   const persistNow = useCallback(() => {
     clearTimeout(saveTimer.current);
     if (dataRef.current) saveData(dataRef.current);
-    AsyncStorage.setItem(BASE_KEY, JSON.stringify(baseRef.current)).catch(() => {});
+    // On disk, keep only what the cloud has confirmed (see confirmedBase).
+    const b = baseRef.current;
+    const saved = b ? { uid: b.uid, base: confirmedBase(b.base, inflight.current.filter((w) => w.uid === b.uid)) } : null;
+    AsyncStorage.setItem(BASE_KEY, JSON.stringify(saved)).catch(() => {});
   }, []);
 
   useEffect(() => {
+    let cleanup;
     (async () => {
-      const [d, m, b] = await Promise.all([
+      const [d, m, b, combine] = await Promise.all([
         loadData(),
         AsyncStorage.getItem(MODE_KEY).catch(() => null),
         AsyncStorage.getItem(BASE_KEY).catch(() => null),
+        AsyncStorage.getItem(COMBINE_KEY).catch(() => null),
       ]);
       try { baseRef.current = b ? JSON.parse(b) : null; } catch { baseRef.current = null; }
+      combineRef.current = combine === '1';
       dataRef.current = d;
       setDataState(d);
       setMode(m);
       setModeLoaded(true);
+      // Remove receipt photos nothing uses any more (a form left unsaved, an undo, a restore).
+      cleanup = setTimeout(() => { if (dataRef.current) cleanupReceipts(dataRef.current.transactions); }, 5000);
     })();
     requestPersistentStorage();
+    return () => clearTimeout(cleanup);
   }, []);
 
   // ---- Cloud sync ----
@@ -81,7 +98,7 @@ export function DataProvider({ children }) {
   const showStatus = useCallback(() => {
     const failed = writeFailed.current || listenFailed.current;
     setSyncError(failed || null);
-    setSyncStatus(pendingWrites.current > 0 ? 'syncing' : failed ? 'error' : 'idle');
+    setSyncStatus(inflight.current.length > 0 ? 'syncing' : failed ? 'error' : 'idle');
   }, []);
 
   const flush = useCallback(() => {
@@ -92,10 +109,11 @@ export function DataProvider({ children }) {
     const local = splitData(dataRef.current);
     const changes = diff(b.base, local);
     if (changes.empty) return;
-    const before = b.base;
+    const write = { uid: u.uid, before: b.base, changes };
+    // In memory, treat these as sent at once so a cloud update arriving meanwhile cannot undo them.
     baseRef.current = { uid: u.uid, base: local };
+    inflight.current = [...inflight.current, write];
     persistNow();
-    pendingWrites.current += 1;
     showStatus();
     writeChanges(u.uid, changes).then(() => {
       writeFailed.current = null;
@@ -104,12 +122,10 @@ export function DataProvider({ children }) {
       // The cloud refused these changes. Mark them as not sent, so they stay on this phone
       // and the next sync tries again.
       const cur = baseRef.current;
-      if (cur && cur.uid === u.uid) {
-        baseRef.current = { uid: u.uid, base: unsend(cur.base, before, changes) };
-        persistNow();
-      }
+      if (cur && cur.uid === u.uid) baseRef.current = { uid: u.uid, base: unsend(cur.base, write.before, changes) };
     }).finally(() => {
-      pendingWrites.current -= 1;
+      inflight.current = inflight.current.filter((w) => w !== write);
+      persistNow();
       showStatus();
     });
   }, [persistNow, showStatus]);
@@ -119,27 +135,21 @@ export function DataProvider({ children }) {
     const u = userRef.current;
     const { meta, tx, fromCache } = remoteRef.current;
     if (!u || meta === undefined || tx === undefined || !dataRef.current) return;
-    const remote = { meta: meta || {}, tx };
     const local = splitData(dataRef.current);
     const b = baseRef.current;
-    let next;
-    if (!b || b.uid !== u.uid) {
-      // First sync for this account on this phone: wait for the server's answer. An empty
-      // offline cache would otherwise look like an empty account and get this phone's data.
-      if (fromCache.meta || fromCache.tx) return;
-      const first = firstSync(local, remote);
-      next = first.next;
-      baseRef.current = { uid: u.uid, base: first.base };
-    } else {
-      // The two listeners report separately, so only merge the side that changed.
-      // Otherwise a fresh settings update next to a not yet updated transaction list
-      // would briefly undo a transaction that was just added.
-      const updated = which === 'meta' ? { meta: remote.meta, tx: b.base.tx } : { meta: b.base.meta, tx: remote.tx };
-      next = merge(local, b.base, updated);
-      baseRef.current = { uid: u.uid, base: updated };
+    const first = !b || b.uid !== u.uid;
+    const step = remoteUpdate({
+      local, base: first ? null : b.base, remote: { meta: meta || {}, tx }, which, fromCache,
+      trustCache: isWeb, combine: combineRef.current,
+    });
+    if (!step) return;
+    baseRef.current = { uid: u.uid, base: step.base };
+    if (first && combineRef.current) {
+      combineRef.current = false;
+      AsyncStorage.removeItem(COMBINE_KEY).catch(() => {});
     }
-    if (!deepEqual(next, local)) {
-      const joined = joinData(next);
+    if (!deepEqual(step.next, local)) {
+      const joined = joinData(step.next);
       // Only replace when the cloud copy looks like app data.
       if (Array.isArray(joined.budgets)) setData(migrate(joined));
     }
@@ -192,24 +202,62 @@ export function DataProvider({ children }) {
     syncTimer.current = setTimeout(flush, SYNC_DELAY);
   }, [data, persistNow, flush]);
 
+  // ---- The date ----
+
+  // The app can stay open (or sit in the background) past midnight. Move "today" on, and if the
+  // month being looked at was the one that just ended, follow into the new month.
+  const refreshDay = useCallback(() => {
+    const t = todayString();
+    const prev = todayRef.current;
+    if (t === prev) return;
+    todayRef.current = t;
+    setToday(t);
+    const was = periodOf(prev);
+    setPeriod((p) => (p.year === was.year && p.month === was.month ? periodOf(t) : p));
+  }, []);
+
+  useEffect(() => {
+    const id = setInterval(refreshDay, 60 * 1000);
+    return () => clearInterval(id);
+  }, [refreshDay]);
+
   // iOS may suspend the app soon after it leaves the screen, so write everything out then.
-  // Coming back to the app is a good moment to retry a sync that failed.
+  // Coming back to the app is a good moment to retry a sync that failed, and to check the date.
   useEffect(() => {
     const sub = AppState.addEventListener('change', (s) => {
-      if (s !== 'active') { persistNow(); flush(); } else retrySync();
+      if (s !== 'active') { persistNow(); flush(); } else { refreshDay(); retrySync(); }
     });
     return () => sub.remove();
-  }, [persistNow, flush, retrySync]);
+  }, [persistNow, flush, retrySync, refreshDay]);
 
-  // Browser only: know when there is no connection, and sync as soon as it returns.
+  // ---- Connection ----
+
+  const setConnected = useCallback((up) => {
+    const was = onlineRef.current;
+    onlineRef.current = up;
+    setOnline(up);
+    if (up && !was) retrySync();
+  }, [retrySync]);
+
+  // Browser: the online and offline events.
   useEffect(() => {
     if (!isWeb || typeof window === 'undefined') return undefined;
-    const up = () => { setOnline(true); retrySync(); };
-    const down = () => setOnline(false);
+    const up = () => setConnected(true);
+    const down = () => setConnected(false);
     window.addEventListener('online', up);
     window.addEventListener('offline', down);
     return () => { window.removeEventListener('online', up); window.removeEventListener('offline', down); };
-  }, [retrySync]);
+  }, [setConnected]);
+
+  // Phone: expo-network. Unknown values count as online, so a missing answer never blocks syncing.
+  useEffect(() => {
+    if (isWeb) return undefined;
+    const apply = (s) => setConnected(!!s && s.isConnected !== false && s.isInternetReachable !== false);
+    let live = true;
+    Network.getNetworkStateAsync().then((s) => { if (live) apply(s); }).catch(() => {});
+    const sub = Network.addNetworkStateListener(apply);
+    return () => { live = false; sub.remove(); };
+  }, [setConnected]);
 
   // ---- Bill reminders ----
 
@@ -222,7 +270,7 @@ export function DataProvider({ children }) {
       rescheduleBillReminders(recurring, billReminders, remindDaysBefore).then(setReminderCount);
     }, 800);
     return () => clearTimeout(t);
-  }, [recurring, billReminders, remindDaysBefore]);
+  }, [recurring, billReminders, remindDaysBefore, today]);
 
   // ---- Edits ----
 
@@ -249,7 +297,11 @@ export function DataProvider({ children }) {
   }, []);
 
   // create: true makes a new account, false signs in to an existing one. Throws on failure.
-  const signIn = useCallback(async (email, password, create) => {
+  // combine: if the account already has data, add this device's data to it instead of replacing it.
+  const signIn = useCallback(async (email, password, create, combine = false) => {
+    combineRef.current = !!combine;
+    if (combine) await AsyncStorage.setItem(COMBINE_KEY, '1').catch(() => {});
+    else await AsyncStorage.removeItem(COMBINE_KEY).catch(() => {});
     if (create) await createAccount(email, password);
     else await signInEmail(email, password);
     await AsyncStorage.removeItem(MODE_KEY).catch(() => {});
@@ -268,7 +320,7 @@ export function DataProvider({ children }) {
     const b = baseRef.current;
     if (!u || !dataRef.current) return false;
     if (!b || b.uid !== u.uid) return dataRef.current.transactions.length > 0;
-    return pendingWrites.current > 0 || !diff(b.base, splitData(dataRef.current)).empty;
+    return inflight.current.length > 0 || !diff(b.base, splitData(dataRef.current)).empty;
   }, []);
 
   // Signing out clears this device's copy; the data stays in the cloud account.
@@ -276,6 +328,7 @@ export function DataProvider({ children }) {
     flush();
     await signOutCloud();
     baseRef.current = null;
+    inflight.current = [];
     writeFailed.current = null;
     listenFailed.current = null;
     setData(freshData());
@@ -284,6 +337,7 @@ export function DataProvider({ children }) {
   }, [flush, persistNow, setData, showStatus]);
 
   // Opens the Add screen with these values filled in (store, amount, category, ...).
+  // billId and due: the subscription or bill being logged, so saving marks it paid.
   const startDraft = useCallback((values) => setDraft({ ...values, n: Date.now() }), []);
 
   const authReady = !cloudAvailable || user !== undefined;
@@ -291,11 +345,11 @@ export function DataProvider({ children }) {
   const needsSignIn = ready && cloudAvailable && !user && mode !== 'local';
 
   const value = useMemo(() => ({
-    data, setData, update, saveTx, delTx, period, setPeriod, reminderCount,
+    data, setData, update, saveTx, delTx, period, setPeriod, today, reminderCount,
     ready, needsSignIn,
     activityCategory, setActivityCategory, draft, startDraft,
     account: { cloudAvailable, user: user || null, mode, syncStatus, syncError, online, hasUnsynced, retrySync, signIn, signOut, chooseLocal, startSignIn },
-  }), [data, setData, update, saveTx, delTx, period, reminderCount, ready, needsSignIn, activityCategory, draft, startDraft,
+  }), [data, setData, update, saveTx, delTx, period, today, reminderCount, ready, needsSignIn, activityCategory, draft, startDraft,
     user, mode, syncStatus, syncError, online, hasUnsynced, retrySync, signIn, signOut, chooseLocal, startSignIn]);
 
   return <DataContext.Provider value={value}>{children}</DataContext.Provider>;

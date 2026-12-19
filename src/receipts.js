@@ -87,12 +87,24 @@ export function deleteReceipt(ref) {
   }
 }
 
-// Turns a stored reference into something an <Image> can show.
+// Photos are kept on the device that took them and are not synced. A transaction synced from
+// another device keeps its reference, but the photo is not here.
+function nativeFileHere(ref) {
+  if (!ref || ref.startsWith('idb:')) return false;
+  try {
+    return new File(ref).exists;
+  } catch {
+    return false;
+  }
+}
+
+// Turns a stored reference into something an <Image> can show: a uri, null when the photo is
+// not on this device, or undefined while it is still loading.
 export function useReceiptUri(ref) {
   const inDb = !!ref && ref.startsWith('idb:');
   const [loaded, setLoaded] = useState({ ref: null, uri: null });
   useEffect(() => {
-    if (!inDb) return undefined;
+    if (!isWeb || !inDb) return undefined;
     let live = true;
     idb('readonly', (s) => s.get(ref.slice(4)))
       .then((v) => { if (live) setLoaded({ ref, uri: v || null }); })
@@ -100,6 +112,42 @@ export function useReceiptUri(ref) {
     return () => { live = false; };
   }, [ref, inDb]);
   if (!ref) return null;
-  if (!inDb) return ref;
-  return loaded.ref === ref ? loaded.uri : null;
+  if (!isWeb) return nativeFileHere(ref) ? ref : null;
+  if (!inDb) return null;
+  return loaded.ref === ref ? loaded.uri : undefined;
+}
+
+// Photo names end in the time they were taken ('<id>-<ms>' or '<id>-<ms>.jpg').
+const takenAt = (name) => Number((/-(\d{12,})(?:\.\w+)?$/.exec(name) || [])[1]) || 0;
+const fileName = (ref) => {
+  const last = String(ref).split('/').pop() || '';
+  try { return decodeURIComponent(last); } catch { return last; }
+};
+// A photo for a form that is still open (in another tab, say) is not in any transaction yet,
+// so only photos older than this are removed.
+const KEEP_NEW_FOR = 24 * 60 * 60 * 1000;
+
+// Deletes photos on this device that no transaction uses any more: the form was left without
+// saving, the expense was undone or deleted elsewhere, or the data was erased or restored.
+export async function cleanupReceipts(transactions) {
+  const cutoff = Date.now() - KEEP_NEW_FOR;
+  try {
+    if (isWeb) {
+      const used = new Set(transactions.map((t) => t.receipt).filter((r) => r && r.startsWith('idb:')).map((r) => r.slice(4)));
+      const keys = (await idb('readonly', (s) => s.getAllKeys())) || [];
+      const unused = keys.map(String).filter((k) => !used.has(k) && takenAt(k) < cutoff);
+      if (unused.length) await idb('readwrite', (s) => { unused.forEach((k) => s.delete(k)); return null; });
+      return unused.length;
+    }
+    const dir = new Directory(Paths.document, 'receipts');
+    if (!dir.exists) return 0;
+    const used = new Set(transactions.map((t) => t.receipt).filter(Boolean).map(fileName));
+    let n = 0;
+    for (const f of dir.list()) {
+      if (f instanceof File && !used.has(f.name) && takenAt(f.name) < cutoff) { f.delete(); n += 1; }
+    }
+    return n;
+  } catch {
+    return 0; // Tidying up is optional; never get in the way of the app.
+  }
 }

@@ -2,7 +2,9 @@ import { File, Paths } from 'expo-file-system';
 import * as Sharing from 'expo-sharing';
 import * as DocumentPicker from 'expo-document-picker';
 import { isWeb, say, confirmAction } from './platform';
-import { transactionsToCsv, csvToTransactions, newId, migrate, todayString } from './logic';
+import {
+  transactionsToCsv, csvToTransactions, newId, migrate, todayString, isValidDate, addCategory, FALLBACK_CATEGORY, INCOME,
+} from './logic';
 
 // Web: share sheet with a file where supported (iPhone: Save to Files, AirDrop, Mail),
 // otherwise a normal download. Native: write to cache then open the share sheet.
@@ -82,8 +84,12 @@ export async function importFile(data, { update, replaceAll }) {
       if (!Array.isArray(parsed.transactions) || !Array.isArray(parsed.budgets)) throw new Error('Not a backup from this app');
       const restore = () => {
         try {
-          replaceAll(migrate(parsed));
-          say('Backup restored', `${parsed.transactions.length} transactions loaded. Receipt photos are not included in backups.`);
+          const d = migrate(parsed);
+          // Without a readable date a transaction would never show in any month.
+          const good = d.transactions.filter((t) => isValidDate(t.date));
+          const dropped = d.transactions.length - good.length;
+          replaceAll({ ...d, transactions: good });
+          say('Backup restored', `${good.length} transactions loaded.${dropped ? ` ${dropped} with a date that could not be read were left out.` : ''} Receipt photos are not included in backups.`);
         } catch (e) {
           say('Import failed', String(e.message || e));
         }
@@ -98,13 +104,20 @@ export async function importFile(data, { update, replaceAll }) {
         restore();
       }
     } else {
-      const cats = [...data.budgets.map((b) => b.category), 'Income'];
-      const { transactions, skipped } = csvToTransactions(text, cats);
-      const key = (t) => `${t.date}|${t.category}|${t.amount}|${t.description}|${t.store || ''}`;
+      const cats = [...data.budgets.map((b) => b.category), INCOME];
+      const { transactions, skipped, uncategorised } = csvToTransactions(text, cats);
+      const key = (t) => `${t.date}|${t.category}|${t.amount}|${(t.description || '').trim()}|${(t.store || '').trim()}`;
       const have = new Set(data.transactions.map(key));
       const fresh = transactions.filter((t) => !have.has(key(t)));
-      update((d) => ({ ...d, transactions: [...d.transactions, ...fresh.map((t) => ({ ...t, id: newId(), split: null, receipt: null }))] }));
-      say('Import finished', `${fresh.length} added, ${transactions.length - fresh.length} duplicates ignored, ${skipped} rows skipped.`);
+      update((d) => {
+        const next = { ...d, transactions: [...d.transactions, ...fresh.map((t) => ({ ...t, id: newId(), split: null, receipt: null }))] };
+        const needsFallback = fresh.some((t) => t.category === FALLBACK_CATEGORY) && !d.budgets.some((b) => b.category === FALLBACK_CATEGORY);
+        return needsFallback ? addCategory(next, FALLBACK_CATEGORY) : next;
+      });
+      const parts = [`${fresh.length} added`, `${transactions.length - fresh.length} duplicates ignored`];
+      if (skipped) parts.push(`${skipped} rows skipped (no readable date or amount)`);
+      if (uncategorised) parts.push(`${uncategorised} put in ${FALLBACK_CATEGORY} because their category is not in your budget`);
+      say('Import finished', `${parts.join(', ')}.`);
     }
   } catch (e) {
     say('Import failed', String(e.message || e));

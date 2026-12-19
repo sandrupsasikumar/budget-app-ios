@@ -4,16 +4,17 @@ import { Card, H, Btn, Chip, Field, Screen, T, Row, Toggle, Icon, useNumberText 
 import { useTheme } from '../theme';
 import {
   money, percent, todayString, dayLabel, FALLBACK_CATEGORY, categoryCount, categoryProblem, addCategory, renameCategory,
-  removeCategoryProblem, removeCategory,
+  removeCategoryProblem, removeCategory, parseAmount,
 } from '../logic';
 import { freshData } from '../storage';
 import { exportCsv, exportBackup, importFile } from '../dataio';
 import { confirmAction, isWeb, say } from '../platform';
 
-// count: transactions in this category. onRename(name) returns a message when the name cannot be used.
+// count: transactions in this category. onChange(patch) updates this category's budget.
+// onRename(name) returns a message when the name cannot be used.
 function BudgetRow({ b, count, onChange, onRename, onRemove }) {
   const c = useTheme();
-  const [text, setText] = useNumberText(b.monthly);
+  const [text, setText] = useNumberText(b.monthly, String, parseAmount);
   const [editing, setEditing] = useState(false);
   const [name, setName] = useState(b.category);
   const [problem, setProblem] = useState(null);
@@ -32,11 +33,11 @@ function BudgetRow({ b, count, onChange, onRename, onRemove }) {
           <Icon name={editing ? 'chevron-up' : 'create-outline'} size={16} color={c.muted} />
         </Pressable>
         <Field style={{ width: 100 }} value={text} keyboardType="decimal-pad" accessibilityLabel={`${b.category} monthly budget`}
-          onChangeText={(v) => { setText(v); const n = parseFloat(v); if (!Number.isNaN(n) && n >= 0) onChange({ ...b, monthly: n }); }} />
+          onChangeText={(v) => { setText(v); const n = parseAmount(v); if (!Number.isNaN(n) && n >= 0) onChange({ monthly: n }); }} />
       </Row>
       <Row style={{ gap: 6 }}>
-        {['Fixed', 'Flexible'].map((t) => <Chip key={t} label={t} active={b.type === t} onPress={() => onChange({ ...b, type: t })} />)}
-        <Chip label="Rollover" icon="repeat" active={!!b.rollover} onPress={() => onChange({ ...b, rollover: !b.rollover })} />
+        {['Fixed', 'Flexible'].map((t) => <Chip key={t} label={t} active={b.type === t} onPress={() => onChange({ type: t })} />)}
+        <Chip label="Rollover" icon="repeat" active={!!b.rollover} onPress={() => onChange({ rollover: !b.rollover })} />
       </Row>
       {editing && (
         <View style={{ gap: 8, padding: 10, borderRadius: 12, backgroundColor: c.raised }}>
@@ -134,8 +135,8 @@ export default function Budget({ data, update, replaceAll, reminderCount, accoun
   const synced = !!account?.user;
   const total = data.budgets.reduce((a, b) => a + b.monthly, 0);
   const income = data.settings.expectedIncome;
-  const [incText, setIncText] = useNumberText(income);
-  const [thrText, setThrText] = useNumberText(data.settings.warnThreshold, (v) => String(Math.round(v * 100)), (t) => parseFloat(t) / 100);
+  const [incText, setIncText] = useNumberText(income, String, parseAmount);
+  const [thrText, setThrText] = useNumberText(data.settings.warnThreshold, (v) => String(Math.round(v * 100)), (t) => parseAmount(t) / 100);
   const setSetting = (k, v) => update((d) => ({ ...d, settings: { ...d.settings, [k]: v } }));
 
   const backup = async () => {
@@ -165,9 +166,9 @@ export default function Budget({ data, update, replaceAll, reminderCount, accoun
       <Card style={{ gap: 12 }}>
         <H>Targets</H>
         <Field label="Expected monthly income ($)" value={incText} keyboardType="decimal-pad"
-          onChangeText={(v) => { setIncText(v); const n = parseFloat(v); if (!Number.isNaN(n) && n >= 0) setSetting('expectedIncome', n); }} />
+          onChangeText={(v) => { setIncText(v); const n = parseAmount(v); if (!Number.isNaN(n) && n >= 0) setSetting('expectedIncome', n); }} />
         <Field label="Warn me when a budget reaches this %" value={thrText} keyboardType="number-pad"
-          onChangeText={(v) => { setThrText(v); const n = parseFloat(v); if (!Number.isNaN(n) && n > 0 && n <= 100) setSetting('warnThreshold', n / 100); }} />
+          onChangeText={(v) => { setThrText(v); const n = parseAmount(v); if (!Number.isNaN(n) && n > 0 && n <= 100) setSetting('warnThreshold', n / 100); }} />
         <Row style={{ justifyContent: 'space-between' }}>
           <T muted>Planned savings</T>
           <T weight="700">{money(income - total)} ({income === 0 ? '0%' : percent((income - total) / income, 1)})</T>
@@ -177,9 +178,10 @@ export default function Budget({ data, update, replaceAll, reminderCount, accoun
       <Card>
         <H right={<T weight="800">{money(total)} / month</T>}
           sub="Tap a name to rename or delete it. Rollover carries unspent money (or overspending) from earlier months this year into the current month.">Monthly budgets</H>
-        {data.budgets.map((b, i) => (
+        {data.budgets.map((b) => (
           <BudgetRow key={b.category} b={b} count={categoryCount(data, b.category)}
-            onChange={(nb) => update((d) => ({ ...d, budgets: d.budgets.map((x, j) => (j === i ? nb : x)) }))}
+            // Matched by name against the latest data, so a sync landing meanwhile cannot shift rows.
+            onChange={(patch) => update((d) => ({ ...d, budgets: d.budgets.map((x) => (x.category === b.category ? { ...x, ...patch } : x)) }))}
             onRename={(name) => rename(b.category, name)} onRemove={() => remove(b.category)} />
         ))}
         <NewCategory data={data} onAdd={(name) => update((d) => addCategory(d, name))} />

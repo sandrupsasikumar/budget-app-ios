@@ -27,7 +27,7 @@ Activity
 
 Plan
 - Savings goals with target, optional date, money added or taken out, and the monthly amount needed
-- Monthly set aside for subscriptions, annual bills, gifts and badminton
+- Monthly set aside for subscriptions, annual bills, gifts and monthly trackers (for example badminton)
 - Subscriptions and bills, one line each: tap one to change its name, cost, budget category or due date, or to log a payment of it as an expense
 - Gifts and trips with your share after splitting
 

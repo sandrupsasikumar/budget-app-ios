@@ -6,7 +6,7 @@ import { isWeb, isIos, isInstalledWebApp } from '../platform';
 import { exportBackup } from '../dataio';
 import {
   dashboard, yearTable, heatmap, monthSummary, trend, categoryBreakdown, upcomingBills,
-  money, percent, MONTHS, todayString, txTitle, dueLabel,
+  money, percent, MONTHS, todayString, txTitle, dueLabel, daysBetween,
 } from '../logic';
 
 export function MonthNav({ period, setPeriod }) {
@@ -41,14 +41,14 @@ function Tile({ label, value, color }) {
   );
 }
 
-function Summary({ data, period, d }) {
+function Summary({ data, period, d, today }) {
   const c = useTheme();
   const sm = useMemo(() => monthSummary(data, period.year, period.month), [data, period]);
   const change = sm.change;
   return (
     <Card style={{ backgroundColor: c.accentSoft, borderColor: c.accentSoft }}>
       <T size={13} color={c.accent} weight="700">
-        {d.daysLeft === 0 ? 'Month summary' : todayString() < d.start ? 'Not started yet' : d.daysLeft === 1 ? 'Last day of the month' : `${d.daysLeft} days left this month`}
+        {d.daysLeft === 0 ? 'Month summary' : today < d.start ? 'Not started yet' : d.daysLeft === 1 ? 'Last day of the month' : `${d.daysLeft} days left this month`}
       </T>
       <Text style={{ fontSize: 30, fontWeight: '800', color: d.totals.remaining < 0 ? c.bad : c.text, marginTop: 4 }}>
         {money(Math.abs(d.totals.remaining))}
@@ -118,9 +118,8 @@ function LeftToSpend({ d, onOpenCategory }) {
   );
 }
 
-function Upcoming({ data, onLogBill }) {
+function Upcoming({ data, onLogBill, today }) {
   const c = useTheme();
-  const today = todayString();
   const list = upcomingBills(data.recurring, today, 4);
   if (!list.length) return null;
   return (
@@ -305,11 +304,11 @@ function InstallHint() {
 
 // Web only: storage can be cleared by the browser, so nudge a backup every 7 days.
 // Not needed when signed in, since the cloud copy is the backup.
-function BackupNudge({ data, update, synced }) {
+function BackupNudge({ data, update, synced, today }) {
   const c = useTheme();
   if (!isWeb || synced) return null;
   const last = data.settings.lastBackup;
-  const days = last ? Math.floor((new Date(todayString()) - new Date(last)) / 86400000) : null;
+  const days = last ? daysBetween(last, today) : null;
   if (days != null && days < 7) return null;
   const run = async () => {
     if (await exportBackup(data)) update((d) => ({ ...d, settings: { ...d.settings, lastBackup: todayString() } }));
@@ -330,18 +329,19 @@ function BackupNudge({ data, update, synced }) {
 
 // onOpenCategory(name): show that category on the Activity tab.
 // onLogBill(bill): open the Add screen filled in with that subscription or bill.
-export default function Dashboard({ data, period, setPeriod, update, synced, onOpenCategory, onLogBill }) {
+// today: 'YYYY-MM-DD', kept current by the app state even if the app stays open past midnight.
+export default function Dashboard({ data, period, setPeriod, today = todayString(), update, synced, onOpenCategory, onLogBill }) {
   const c = useTheme();
-  const d = useMemo(() => dashboard(data, period.year, period.month, todayString()), [data, period]);
+  const d = useMemo(() => dashboard(data, period.year, period.month, today), [data, period, today]);
   const [view, setView] = useState('month');
 
   return (
     <Screen>
       <InstallHint />
       <Welcome data={data} />
-      <BackupNudge data={data} update={update} synced={synced} />
+      <BackupNudge data={data} update={update} synced={synced} today={today} />
       <MonthNav period={period} setPeriod={setPeriod} />
-      <Summary data={data} period={period} d={d} />
+      <Summary data={data} period={period} d={d} today={today} />
       <View style={{ flexDirection: 'row', flexWrap: 'wrap', gap: 10 }}>
         <Tile label="INCOME" value={money(d.income)} color={c.income} />
         <Tile label="SPENT" value={money(d.spending)} />
@@ -358,7 +358,7 @@ export default function Dashboard({ data, period, setPeriod, update, synced, onO
         <Chip label="Charts" icon="pie-chart-outline" active={view === 'charts'} onPress={() => setView('charts')} />
         <Chip label="Year" icon="calendar-outline" active={view === 'year'} onPress={() => setView('year')} />
       </Row>
-      {view === 'month' && (<><LeftToSpend d={d} onOpenCategory={onOpenCategory} /><Upcoming data={data} onLogBill={onLogBill} /></>)}
+      {view === 'month' && (<><LeftToSpend d={d} onOpenCategory={onOpenCategory} /><Upcoming data={data} onLogBill={onLogBill} today={today} /></>)}
       {view === 'charts' && (<><Trends data={data} period={period} /><Breakdown data={data} period={period} onOpenCategory={onOpenCategory} /></>)}
       {view === 'year' && (<><YearTable data={data} period={period} /><Heatmap data={data} period={period} /></>)}
     </Screen>

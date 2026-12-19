@@ -1,6 +1,6 @@
 import { Platform } from 'react-native';
 import * as Notifications from 'expo-notifications';
-import { upcomingReminders, money } from './logic';
+import { upcomingReminders, money, dateLabel } from './logic';
 
 const native = Platform.OS !== 'web';
 const CHANNEL_ALERTS = 'budget-alerts';
@@ -64,7 +64,7 @@ export async function rescheduleBillReminders(recurring, enabled, daysBefore) {
       if (when.getTime() <= now) continue;
       const days = daysBefore === 0 ? 'today' : daysBefore === 1 ? 'tomorrow' : `in ${daysBefore} days`;
       await Notifications.scheduleNotificationAsync({
-        content: { title: `${r.name} is due ${days}`, body: `${money(r.cost)} on ${r.due}` },
+        content: { title: `${r.name} is due ${days}`, body: `${money(r.cost)} on ${dateLabel(r.due)}` },
         trigger: { type: Notifications.SchedulableTriggerInputTypes.DATE, date: when, channelId: CHANNEL_BILLS },
       });
       n += 1;

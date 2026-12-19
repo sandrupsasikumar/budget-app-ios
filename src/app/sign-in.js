@@ -2,7 +2,7 @@ import React, { useState } from 'react';
 import { ActivityIndicator, Pressable, ScrollView, View } from 'react-native';
 import { SafeAreaView } from 'react-native-safe-area-context';
 import Ionicons from '@expo/vector-icons/Ionicons';
-import { Btn, Field, T } from '../ui';
+import { Btn, Field, T, Toggle } from '../ui';
 import { useTheme } from '../theme';
 import { useData } from '../state';
 import { authMessage, resetPassword } from '../cloud';
@@ -16,6 +16,8 @@ export default function SignIn() {
   const [password, setPassword] = useState('');
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState(null);
+  // Signing in to an account that already has data: add this device's data to it (or replace it).
+  const [combine, setCombine] = useState(true);
   const hasLocalData = data.transactions.length > 0;
 
   const submit = async () => {
@@ -23,7 +25,7 @@ export default function SignIn() {
     setBusy(true);
     setError(null);
     try {
-      await account.signIn(email, password, create);
+      await account.signIn(email, password, create, hasLocalData && combine);
     } catch (e) {
       setError(authMessage(e));
     } finally {
@@ -64,10 +66,15 @@ export default function SignIn() {
           onSubmitEditing={submit} returnKeyType="go" />
 
         {error ? <T size={13} color={c.bad}>{error}</T> : null}
-        {hasLocalData ? (
-          <T size={12} muted>
-            This device has {data.transactions.length} transactions. A new account starts with them. Signing in to an account that already has data replaces them with the account&apos;s copy.
-          </T>
+        {hasLocalData && create ? (
+          <T size={12} muted>This device has {data.transactions.length} transactions. The new account starts with them.</T>
+        ) : null}
+        {hasLocalData && !create ? (
+          <Toggle label={`Keep this device's ${data.transactions.length} transactions`}
+            sub={combine
+              ? 'If the account already has data, these are added to it, with any goals, plans and categories they use.'
+              : 'If the account already has data, it replaces what is on this device.'}
+            value={combine} onChange={setCombine} />
         ) : null}
 
         {busy ? <ActivityIndicator color={c.accent} /> : (

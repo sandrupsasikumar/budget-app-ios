@@ -1,5 +1,24 @@
+// @ts-check
 // Pure budget logic. Mirrors the formulas in the original spreadsheet.
 // Dates are plain 'YYYY-MM-DD' strings so they compare correctly as text.
+
+/**
+ * @typedef {{ id: string, date: string, category: string, amount: number, description: string,
+ *   method: string, notes: string, store: string, split: { total: number, people: number } | null,
+ *   receipt: string | null }} Transaction
+ *   amount: positive for spending and income, negative for a refund.
+ * @typedef {{ category: string, monthly: number, type: string, notes: string, rollover: boolean }} Budget
+ * @typedef {{ id: string, name: string, cost: number, frequency: string, dueDate: string, remind: boolean,
+ *   category: string, paidThrough: string }} Bill
+ * @typedef {{ id: string, group: string, item?: string, cost: number, people: number }} SharedCost
+ * @typedef {{ id: string, name: string, months: number[] }} Tracker
+ * @typedef {{ subscriptions: Bill[], bills: Bill[], gifts: SharedCost[], trips: SharedCost[], trackers: Tracker[] }} Recurring
+ * @typedef {{ id: string, name: string, target: number, saved: number, targetDate: string }} Goal
+ * @typedef {{ expectedIncome: number, warnThreshold: number, theme: string, budgetAlerts: boolean,
+ *   billReminders: boolean, remindDaysBefore: number, lastBackup?: string }} Settings
+ * @typedef {{ version: number, transactions: Transaction[], budgets: Budget[], categories: string[],
+ *   methods: string[], goals: Goal[], settings: Settings, recurring: Recurring }} Data
+ */
 
 export const MONTHS = [
   'January', 'February', 'March', 'April', 'May', 'June',
@@ -10,10 +29,12 @@ export const INCOME = 'Income';
 
 const pad = (n) => String(n).padStart(2, '0');
 
+/** @param {number} year @param {number} month @returns {string} */
 export function monthStart(year, month) {
   return `${year}-${pad(month)}-01`;
 }
 
+/** @param {number} year @param {number} month @returns {string} */
 export function monthEnd(year, month) {
   const last = new Date(Date.UTC(year, month, 0)).getUTCDate();
   return `${year}-${pad(month)}-${pad(last)}`;
@@ -23,21 +44,57 @@ export function todayString(now = new Date()) {
   return `${now.getFullYear()}-${pad(now.getMonth() + 1)}-${pad(now.getDate())}`;
 }
 
+/** @param {unknown} s @returns {s is string} */
 export function isValidDate(s) {
-  if (!/^\d{4}-\d{2}-\d{2}$/.test(s)) return false;
+  if (typeof s !== 'string' || !/^\d{4}-\d{2}-\d{2}$/.test(s)) return false;
   const [y, m, d] = s.split('-').map(Number);
   const dt = new Date(Date.UTC(y, m - 1, d));
   return dt.getUTCFullYear() === y && dt.getUTCMonth() === m - 1 && dt.getUTCDate() === d;
 }
 
+/** @param {string} s @param {number} days @returns {string} */
 export function shiftDate(s, days) {
   const [y, m, d] = s.split('-').map(Number);
   const dt = new Date(Date.UTC(y, m - 1, d + days));
   return `${dt.getUTCFullYear()}-${pad(dt.getUTCMonth() + 1)}-${pad(dt.getUTCDate())}`;
 }
 
-export const round2 = (n) => Math.round((n + Number.EPSILON) * 100) / 100;
+// Reads the date formats bank exports use as well as the app's own 'YYYY-MM-DD'. Dates with the
+// day first are read the Australian way (19/12/2026), unless that cannot be right (12/19/2026).
+// Returns 'YYYY-MM-DD', or null when it is not a real date.
+/** @param {unknown} v @returns {string | null} */
+export function normalizeDate(v) {
+  const s = String(v == null ? '' : v).trim();
+  let y, mo, d;
+  let m = /^(\d{4})[-/.](\d{1,2})[-/.](\d{1,2})(?!\d)/.exec(s);
+  if (m) {
+    [y, mo, d] = [Number(m[1]), Number(m[2]), Number(m[3])];
+  } else if ((m = /^(\d{1,2})[-/.](\d{1,2})[-/.](\d{4}|\d{2})(?!\d)/.exec(s))) {
+    const a = Number(m[1]), b = Number(m[2]);
+    y = Number(m[3]) + (m[3].length === 2 ? 2000 : 0);
+    if (b > 12 && a <= 12) { mo = a; d = b; } else { d = a; mo = b; }
+  } else {
+    return null;
+  }
+  const out = `${y}-${pad(mo)}-${pad(d)}`;
+  return isValidDate(out) ? out : null;
+}
 
+// Typed or imported money: '1,234.50', '$12', '-5', '(5.00)' for minus five. Anything else,
+// such as '12abc', is NaN rather than the 12 that parseFloat would give.
+/** @param {unknown} v @returns {number} */
+export function parseAmount(v) {
+  if (typeof v === 'number') return v;
+  let t = String(v == null ? '' : v).replace(/[$,\s]/g, '');
+  const brackets = /^\((.*)\)$/.exec(t);
+  if (brackets) t = `-${brackets[1]}`;
+  return /^[-+]?(\d+\.?\d*|\.\d+)$/.test(t) ? Number(t) : NaN;
+}
+
+// "+ 0" turns -0 (left over when totals cancel out) into 0.
+export const round2 = (n) => Math.round((n + Number.EPSILON) * 100) / 100 + 0;
+
+/** @param {number} n @param {{ sign?: boolean }} [opts] @returns {string} */
 export function money(n, { sign = false } = {}) {
   const v = round2(n || 0);
   const abs = Math.abs(v).toFixed(2).replace(/\B(?=(\d{3})+(?!\d))/g, ',');
@@ -49,13 +106,39 @@ export function percent(n, digits = 0) {
   return `${(n * 100).toFixed(digits)}%`;
 }
 
-function sumWhere(transactions, pred) {
+const inRange = (x, start, end) => x.date >= start && x.date <= end;
+
+// Totals per month and category, worked out in one pass and reused by every screen. The
+// transaction list is replaced (never changed in place) on every edit, so the list itself is the
+// cache key and a new list gets a new index.
+const indexCache = new WeakMap();
+/** @param {Transaction[]} transactions @returns {Map<string, number>} */
+function monthIndex(transactions) {
+  let idx = indexCache.get(transactions);
+  if (idx) return idx;
+  idx = new Map();
+  const add = (k, v) => idx.set(k, (idx.get(k) || 0) + v);
+  for (const t of transactions) {
+    const ym = String(t.date || '').slice(0, 7);
+    add(`${ym}|${t.category}`, t.amount);
+    add(`${ym}|*`, t.amount);
+  }
+  indexCache.set(transactions, idx);
+  return idx;
+}
+const ymKey = (y, m) => `${y}-${pad(m)}`;
+// One category's total for a month.
+const catTotal = (transactions, category, y, m) => monthIndex(transactions).get(`${ymKey(y, m)}|${category}`) || 0;
+// Spending (everything except Income) for a month.
+const spendTotal = (transactions, y, m) =>
+  (monthIndex(transactions).get(`${ymKey(y, m)}|*`) || 0) - catTotal(transactions, INCOME, y, m);
+// One category's total from January to the given month.
+/** @param {Transaction[]} transactions @param {string} category @param {number} y @param {number} toMonth */
+function catYtd(transactions, category, y, toMonth) {
   let t = 0;
-  for (const x of transactions) if (pred(x)) t += x.amount;
+  for (let m = 1; m <= toMonth; m++) t += catTotal(transactions, category, y, m);
   return t;
 }
-
-const inRange = (x, start, end) => x.date >= start && x.date <= end;
 
 export function statusFor(actual, budget, threshold) {
   if (budget === 0 && actual === 0) return '-';
@@ -66,9 +149,10 @@ export function statusFor(actual, budget, threshold) {
 
 // Rollover: unspent (or overspent) budget from earlier months of the same
 // year carries into this month, for categories with rollover switched on.
+/** @param {Data} data @param {Budget} b @param {number} year @param {number} month @returns {number} */
 export function carryFor(data, b, year, month) {
   if (!b.rollover || month <= 1) return 0;
-  const spent = sumWhere(data.transactions, (x) => x.category === b.category && inRange(x, `${year}-01-01`, monthEnd(year, month - 1)));
+  const spent = catYtd(data.transactions, b.category, year, month - 1);
   return round2(b.monthly * (month - 1) - spent);
 }
 
@@ -80,21 +164,19 @@ export function daysLeftIn(year, month, today) {
   return total - Number(today.slice(8)) + 1;
 }
 
+/** @param {Data} data @param {number} year @param {number} month @param {string} [today] */
 export function dashboard(data, year, month, today = todayString()) {
   const { transactions, budgets, settings } = data;
   const start = monthStart(year, month);
   const end = monthEnd(year, month);
-  const ytdStart = `${year}-01-01`;
   const thr = settings.warnThreshold;
   const daysLeft = daysLeftIn(year, month, today);
 
-  const income = sumWhere(transactions, (x) => x.category === INCOME && inRange(x, start, end));
+  const income = catTotal(transactions, INCOME, year, month);
 
   const rows = budgets.map((b) => {
-    const actual = sumWhere(transactions, (x) => x.category === b.category && inRange(x, start, end));
-    const ytdActual = sumWhere(transactions, (x) => x.category === b.category && inRange(x, ytdStart, end));
-    const carry = carryFor(data, b, year, month);
-    const available = round2(b.monthly + carry);
+    const { actual, carry, available } = categoryMonth(data, b, year, month);
+    const ytdActual = catYtd(transactions, b.category, year, month);
     const remaining = round2(available - actual);
     return {
       category: b.category,
@@ -124,24 +206,29 @@ export function dashboard(data, year, month, today = todayString()) {
 
   const spending = totals.actual;
   const net = round2(income - spending);
-  const all = sumWhere(transactions, (x) => inRange(x, start, end));
-  const unmatched = round2(all - income - spending);
+  const unmatched = round2(spendTotal(transactions, year, month) - spending);
 
   return {
     start, end, income, spending, net, daysLeft,
     savingsRate: income === 0 ? 0 : net / income,
-    budgetUsed: totals.budget === 0 ? 0 : spending / totals.budget,
     rows, totals, unmatched,
   };
 }
 
+// What one budget category had and used in a month.
+/** @param {Data} data @param {Budget} b @param {number} year @param {number} month */
+function categoryMonth(data, b, year, month) {
+  const actual = catTotal(data.transactions, b.category, year, month);
+  const carry = carryFor(data, b, year, month);
+  return { actual, carry, available: round2(b.monthly + carry) };
+}
+
+/** @param {Data} data @param {number} year */
 export function yearTable(data, year) {
   const out = [];
   for (let m = 1; m <= 12; m++) {
-    const s = monthStart(year, m);
-    const e = monthEnd(year, m);
-    const income = sumWhere(data.transactions, (x) => x.category === INCOME && inRange(x, s, e));
-    const spending = sumWhere(data.transactions, (x) => x.category !== INCOME && inRange(x, s, e));
+    const income = catTotal(data.transactions, INCOME, year, m);
+    const spending = spendTotal(data.transactions, year, m);
     const net = income - spending;
     out.push({ month: m, label: MONTHS_SHORT[m - 1], income: round2(income), spending: round2(spending), net: round2(net), rate: income === 0 ? null : net / income });
   }
@@ -151,15 +238,12 @@ export function yearTable(data, year) {
   return { months: out, total: { income, spending, net, rate: income === 0 ? null : net / income } };
 }
 
+/** @param {Data} data @param {number} year */
 export function heatmap(data, year) {
   const cats = data.budgets.map((b) => b.category);
   const grid = cats.map((category) => {
     const cells = [];
-    for (let m = 1; m <= 12; m++) {
-      const s = monthStart(year, m);
-      const e = monthEnd(year, m);
-      cells.push(round2(sumWhere(data.transactions, (x) => x.category === category && inRange(x, s, e))));
-    }
+    for (let m = 1; m <= 12; m++) cells.push(round2(catTotal(data.transactions, category, year, m)));
     return { category, cells, total: round2(cells.reduce((a, v) => a + v, 0)) };
   });
   const max = Math.max(0, ...grid.flatMap((g) => g.cells));
@@ -178,25 +262,21 @@ export function share(item) {
   return item.people > 0 ? item.cost / item.people : 0;
 }
 
+export const trackerTotal = (t) => t.months.reduce((a, v) => a + v, 0);
+
+/** @param {Recurring} recurring */
 export function planSummary(recurring) {
   const subs = recurring.subscriptions.reduce((a, s) => a + perYear(s), 0);
   const bills = recurring.bills.reduce((a, s) => a + perYear(s), 0);
   const gifts = recurring.gifts.reduce((a, g) => a + share(g), 0);
-  const badminton = recurring.badminton.reduce((a, b) => a + b.cost, 0);
   const lines = [
     { label: 'Subscriptions', perYear: subs },
     { label: 'Annual bills', perYear: bills },
     { label: 'Gifts and birthdays', perYear: gifts },
-    { label: 'Badminton', perYear: badminton },
+    ...recurring.trackers.map((t) => ({ label: t.name || 'Untitled tracker', perYear: trackerTotal(t) })),
   ].map((l) => ({ ...l, perMonth: l.perYear / 12 }));
   const totalYear = lines.reduce((a, l) => a + l.perYear, 0);
   return { lines, totalYear, totalMonth: totalYear / 12 };
-}
-
-export function tripTotals(trips) {
-  const map = new Map();
-  for (const t of trips) map.set(t.group, (map.get(t.group) || 0) + share(t));
-  return [...map.entries()].map(([group, total]) => ({ group, total }));
 }
 
 // ---- CSV (same columns as the Transactions tab, so it pastes straight into Google Sheets) ----
@@ -206,6 +286,7 @@ const csvCell = (v) => {
   return /[",\n\r]/.test(s) ? `"${s.replace(/"/g, '""')}"` : s;
 };
 
+/** @param {Transaction[]} transactions @returns {string} */
 export function transactionsToCsv(transactions) {
   const header = ['Date', 'Description', 'Category', 'Amount', 'Payment Method', 'Notes', 'Store'];
   const sorted = [...transactions].sort((a, b) => (a.date < b.date ? -1 : a.date > b.date ? 1 : 0));
@@ -215,6 +296,7 @@ export function transactionsToCsv(transactions) {
   return [header.join(','), ...lines].join('\n') + '\n';
 }
 
+/** @param {string} text @returns {string[][]} */
 export function parseCsv(text) {
   const rows = [];
   let row = [];
@@ -240,6 +322,7 @@ export function parseCsv(text) {
   return rows;
 }
 
+/** @param {string} text @param {string[]} validCategories */
 export function csvToTransactions(text, validCategories) {
   const rows = parseCsv(text);
   if (rows.length < 2) return { transactions: [], skipped: 0 };
@@ -248,22 +331,36 @@ export function csvToTransactions(text, validCategories) {
   const iDate = col('date'), iDesc = col('description'), iCat = col('category'),
     iAmt = col('amount'), iMeth = col('payment method'), iNotes = col('notes'), iStore = col('store');
   if (iDate < 0 || iCat < 0 || iAmt < 0) throw new Error('CSV needs Date, Category and Amount columns');
-  const out = [];
-  let skipped = 0;
+  const byName = new Map(validCategories.map((c) => [c.toLowerCase(), c]));
+  const cell = (r, i) => (i >= 0 ? String(r[i] || '').trim() : '');
+  const parsed = [];
+  let skipped = 0, uncategorised = 0;
   for (const r of rows.slice(1)) {
-    const date = (r[iDate] || '').trim().slice(0, 10);
-    const amount = parseFloat(String(r[iAmt] || '').replace(/[$,]/g, ''));
-    const category = (r[iCat] || '').trim();
-    if (!isValidDate(date) || Number.isNaN(amount) || !validCategories.includes(category)) { skipped++; continue; }
-    out.push({
-      date, amount: Math.abs(amount), category,
-      description: iDesc >= 0 ? r[iDesc] || '' : '',
-      method: iMeth >= 0 ? r[iMeth] || '' : '',
-      notes: iNotes >= 0 ? r[iNotes] || '' : '',
-      store: iStore >= 0 ? r[iStore] || '' : '',
+    const date = normalizeDate(r[iDate]);
+    const amount = parseAmount(r[iAmt]);
+    if (!date || Number.isNaN(amount)) { skipped++; continue; }
+    // Rows whose category is not in the budget are kept in Uncategorised, with the original name in the notes.
+    const raw = cell(r, iCat);
+    let category = byName.get(raw.toLowerCase());
+    let notes = cell(r, iNotes);
+    if (!category) {
+      category = FALLBACK_CATEGORY;
+      uncategorised++;
+      if (raw) notes = [notes, `Category in file: ${raw}`].filter(Boolean).join('. ');
+    }
+    parsed.push({
+      date, amount, category, notes,
+      description: cell(r, iDesc), method: cell(r, iMeth), store: cell(r, iStore),
     });
   }
-  return { transactions: out, skipped };
+  // This app (and its own export) writes spending as positive and refunds as negative. Many banks
+  // do the opposite, so when most spending rows are negative, read the whole file the bank's way.
+  const spend = parsed.filter((t) => t.category !== INCOME && t.amount !== 0);
+  const flip = spend.length > 0 && spend.filter((t) => t.amount < 0).length > spend.length / 2;
+  const transactions = parsed.map((t) => ({
+    ...t, amount: round2(t.category === INCOME ? Math.abs(t.amount) : flip ? -t.amount : t.amount),
+  }));
+  return { transactions, skipped, uncategorised };
 }
 
 let counter = 0;
@@ -279,21 +376,27 @@ export const DATA_VERSION = 2;
 const DEFAULT_METHODS = ['Credit Card', 'Debit Card', 'Cash', 'Bank Transfer', 'Other'];
 const list = (v) => (Array.isArray(v) ? v : []);
 
-// Twelve { month, cost } rows. Backups from the other version of the app keep badminton
-// as a "Badminton" tracker with a months array instead, so take the numbers from there.
-function badmintonMonths(r) {
-  const tracker = list(r.trackers).find((t) => /badminton/i.test((t && t.name) || '') && Array.isArray(t.months));
-  const have = list(r.badminton);
-  return Array.from({ length: 12 }, (_, i) => {
-    if (have.length) return { ...(have[i] || {}), month: i + 1, cost: Number(have[i] && have[i].cost) || 0 };
-    return { month: i + 1, cost: tracker ? Number(tracker.months[i]) || 0 : 0 };
-  });
+const twelve = (f) => Array.from({ length: 12 }, (_, i) => Number(f(i)) || 0);
+
+// Monthly trackers: { id, name, months: [12 amounts] }, for costs that change month to month.
+// Older data kept a single badminton list of twelve { month, cost } rows; that becomes a
+// "Badminton" tracker (the same shape the other version of the app already uses).
+function migrateTrackers(r) {
+  let out = list(r.trackers).filter((t) => t && typeof t === 'object').map((t) => ({
+    ...t, id: t.id || newId(), name: String(t.name || ''), months: twelve((i) => list(t.months)[i]),
+  }));
+  const old = list(r.badminton);
+  if (old.some((b) => Number(b && b.cost)) && !out.some((t) => /badminton/i.test(t.name))) {
+    out = [...out, { id: newId(), name: 'Badminton', months: twelve((i) => old[i] && old[i].cost) }];
+  }
+  return out;
 }
 
 // Brings any saved or restored data up to what the screens expect. It fills in whatever is
 // missing regardless of the version number, because backups can come from other versions of
 // the app (for example "version 3" ones with trackers instead of badminton). Unknown extra
 // fields are kept as they are.
+/** @param {any} data Anything saved, synced or restored. @returns {Data} */
 export function migrate(data) {
   const d = JSON.parse(JSON.stringify(data || {}));
   d.transactions = list(d.transactions);
@@ -307,24 +410,32 @@ export function migrate(data) {
     ...(d.settings || {}),
   };
   const r = d.recurring && typeof d.recurring === 'object' ? d.recurring : {};
-  const withDue = (x) => ({ name: '', cost: 0, frequency: 'Monthly', dueDate: '', remind: false, category: '', ...x });
-  r.subscriptions = list(r.subscriptions).map(withDue);
-  r.bills = list(r.bills).map(withDue);
-  r.gifts = list(r.gifts);
-  r.trips = list(r.trips);
-  r.badminton = badmintonMonths(r);
+  const withDue = (x) => ({ name: '', cost: 0, frequency: 'Monthly', dueDate: '', remind: false, category: '', paidThrough: '', ...x });
+  // Every list item gets a stable id, so edits and deletes reach the right one even if the list
+  // changes underneath (a sync from another device) between the tap and the save.
+  const withId = (x) => ({ ...x, id: x.id || newId() });
+  r.subscriptions = list(r.subscriptions).map(withDue).map(withId);
+  r.bills = list(r.bills).map(withDue).map(withId);
+  r.gifts = list(r.gifts).map(withId);
+  r.trips = list(r.trips).map(withId);
+  r.trackers = migrateTrackers(r);
+  delete r.badminton;
   d.recurring = r;
   d.version = Math.max(Number(d.version) || 1, DATA_VERSION);
   for (const t of d.transactions) {
     // Ids double as cloud document names, so they must exist and contain no slashes.
     if (!t.id || String(t.id).includes('/')) t.id = newId();
+    // Backups from other versions or edited by hand can hold amounts as text ("12.50"), which
+    // would turn every total into NaN.
+    if (typeof t.amount !== 'number' || !Number.isFinite(t.amount)) {
+      const n = parseAmount(t.amount);
+      t.amount = Number.isFinite(n) ? round2(n) : 0;
+    }
+    if (!isValidDate(t.date)) t.date = normalizeDate(t.date) || String(t.date || '');
+    t.category = t.category == null ? '' : String(t.category);
     if (t.store == null) t.store = '';
     if (t.split === undefined) t.split = null;
     if (t.receipt === undefined) t.receipt = null;
-  }
-  // Subscriptions and bills need stable ids so list rows keep the right values after a delete.
-  for (const list of [d.recurring.subscriptions, d.recurring.bills]) {
-    for (const item of list) if (!item.id) item.id = newId();
   }
   return d;
 }
@@ -379,6 +490,7 @@ export function splitShare(total, people) {
   return people > 0 ? round2(total / people) : round2(total);
 }
 
+/** @param {Data} data @param {number} year @param {number} month */
 export function monthSummary(data, year, month) {
   const s = monthStart(year, month), e = monthEnd(year, month);
   const spend = data.transactions.filter((t) => t.category !== INCOME && inRange(t, s, e));
@@ -389,7 +501,7 @@ export function monthSummary(data, year, month) {
   const real = spend.filter((t) => !isImported(t));
   const biggest = [...real].sort((a, b) => b.amount - a.amount)[0] || null;
   const pm = month === 1 ? { y: year - 1, m: 12 } : { y: year, m: month - 1 };
-  const prev = sumWhere(data.transactions, (t) => t.category !== INCOME && inRange(t, monthStart(pm.y, pm.m), monthEnd(pm.y, pm.m)));
+  const prev = spendTotal(data.transactions, pm.y, pm.m);
   return {
     total: round2(total),
     count: real.length,
@@ -401,15 +513,15 @@ export function monthSummary(data, year, month) {
 }
 
 // Spending and income for the n months ending at (year, month).
+/** @param {Data} data @param {number} year @param {number} month @param {number} [n] */
 export function trend(data, year, month, n = 6) {
   const out = [];
   let y = year, m = month;
   for (let i = 0; i < n; i++) {
-    const s = monthStart(y, m), e = monthEnd(y, m);
     out.unshift({
       year: y, month: m, label: MONTHS_SHORT[m - 1],
-      spending: round2(sumWhere(data.transactions, (t) => t.category !== INCOME && inRange(t, s, e))),
-      income: round2(sumWhere(data.transactions, (t) => t.category === INCOME && inRange(t, s, e))),
+      spending: round2(spendTotal(data.transactions, y, m)),
+      income: round2(catTotal(data.transactions, INCOME, y, m)),
     });
     m -= 1;
     if (m < 1) { m = 12; y -= 1; }
@@ -417,6 +529,7 @@ export function trend(data, year, month, n = 6) {
   return out;
 }
 
+/** @param {Data} data @param {number} year @param {number} month */
 export function categoryBreakdown(data, year, month) {
   const s = monthStart(year, month), e = monthEnd(year, month);
   const map = new Map();
@@ -430,19 +543,21 @@ export function categoryBreakdown(data, year, month) {
 }
 
 // What a category looked like before and after a new transaction, for alerts.
+/** @param {Data} before @param {Data} after @param {Transaction} tx @param {number} threshold */
 export function budgetAlert(before, after, tx, threshold) {
   if (tx.category === INCOME) return null;
   const [y, m] = tx.date.split('-').map(Number);
   const b = before.budgets.find((x) => x.category === tx.category);
   if (!b) return null;
-  const was = dashboard(before, y, m).rows.find((r) => r.category === tx.category);
-  const now = dashboard(after, y, m).rows.find((r) => r.category === tx.category);
-  if (!was || !now || now.available <= 0) return null;
+  // Only this one category is needed, not the whole dashboard.
+  const was = categoryMonth(before, b, y, m);
+  const now = categoryMonth(after, b, y, m);
+  if (now.available <= 0) return null;
   if (now.actual > now.available && was.actual <= was.available) {
     return { level: 'over', title: `${tx.category} is over budget`, body: `${money(now.actual)} spent of ${money(now.available)} in ${MONTHS[m - 1]}.` };
   }
   if (now.actual >= threshold * now.available && was.actual < threshold * was.available && now.actual <= now.available) {
-    return { level: 'near', title: `${tx.category} is at ${percent(now.actual / now.available)}`, body: `${money(now.remaining)} left for ${MONTHS[m - 1]}.` };
+    return { level: 'near', title: `${tx.category} is at ${percent(now.actual / now.available)}`, body: `${money(now.available - now.actual)} left for ${MONTHS[m - 1]}.` };
   }
   return null;
 }
@@ -476,16 +591,29 @@ function addMonths(dateStr, n) {
   return `${target.getUTCFullYear()}-${pad(target.getUTCMonth() + 1)}-${pad(Math.min(d, last))}`;
 }
 
+// The next due date still to pay. paidThrough is the due date of the last payment logged, so a
+// bill logged early (or on the day) moves on to its next due date instead of showing again.
+/** @param {Bill} item @param {string} [today] @returns {string | null} */
 export function nextDue(item, today = todayString()) {
   if (!item.dueDate || !isValidDate(item.dueDate)) return null;
   const step = item.frequency === 'Monthly' ? 1 : item.frequency === 'Annually' ? 12 : 0;
+  const paid = isValidDate(item.paidThrough) ? item.paidThrough : '';
   let k = 0;
   let due = item.dueDate;
-  while (step && due < today && k < 600) { k += 1; due = addMonths(item.dueDate, step * k); }
+  while (step && (due < today || (paid && due <= paid)) && k < 600) { k += 1; due = addMonths(item.dueDate, step * k); }
+  if (!step && paid && due <= paid) return null;
   return due;
 }
 
+// Sets paidThrough on one subscription or bill (by id), wherever it is.
+/** @param {Recurring} recurring @param {string} id @param {string} paidThrough @returns {Recurring} */
+export function setPaidThrough(recurring, id, paidThrough) {
+  const set = (x) => (x.id === id ? { ...x, paidThrough } : x);
+  return { ...recurring, subscriptions: recurring.subscriptions.map(set), bills: recurring.bills.map(set) };
+}
+
 // Reminder dates (local 9am, N days before each due date) for the next 60 days.
+/** @param {Recurring} recurring @param {number} daysBefore @param {string} [today] @param {number} [horizonDays] */
 export function upcomingReminders(recurring, daysBefore, today = todayString(), horizonDays = 60) {
   const out = [];
   const limit = shiftDate(today, horizonDays);
@@ -505,12 +633,13 @@ export function upcomingReminders(recurring, daysBefore, today = todayString(), 
   return out.sort((a, b) => (a.remindOn < b.remindOn ? -1 : 1));
 }
 
+/** @param {Recurring} recurring @param {string} [today] @param {number} [limit] */
 export function upcomingBills(recurring, today = todayString(), limit = 5) {
   return [...recurring.subscriptions, ...recurring.bills]
     .filter((i) => i.name && i.dueDate)
     .map((i) => ({ id: i.id, name: i.name, cost: i.cost, category: i.category || '', due: nextDue(i, today) }))
     .filter((i) => i.due)
-    .sort((a, b) => (a.due < b.due ? -1 : 1))
+    .sort((a, b) => (String(a.due) < String(b.due) ? -1 : 1))
     .slice(0, limit);
 }
 
@@ -535,6 +664,13 @@ export function dayLabel(date, today = todayString()) {
   return `${weekday} ${d} ${MONTHS_SHORT[m - 1]}${date.slice(0, 4) === today.slice(0, 4) ? '' : ` ${y}`}`;
 }
 
+// 'Tue 10 Nov', without words like 'Tomorrow' that depend on when it is read (notifications).
+export function dateLabel(date) {
+  if (!isValidDate(date)) return date || '';
+  const [, m, d] = date.split('-').map(Number);
+  return `${DAYS_SHORT[new Date(utc(date)).getUTCDay()]} ${d} ${MONTHS_SHORT[m - 1]}`;
+}
+
 // For bills: 'Today', 'Tomorrow', 'in 5 days', then the date itself further out.
 export function dueLabel(due, today = todayString()) {
   if (!isValidDate(due)) return due || '';
@@ -546,12 +682,17 @@ export function dueLabel(due, today = todayString()) {
 
 // Newest first. Typing in the search box looks through every month; without search text the
 // list is the chosen month. Category and method filters apply either way.
+/**
+ * @param {Transaction[]} transactions
+ * @param {{ year: number, month: number, q?: string, category?: string, method?: string }} opts
+ * @returns {Transaction[]}
+ */
 export function findTransactions(transactions, { year, month, q = '', category = 'All', method = 'All' }) {
   const needle = q.trim().toLowerCase().replace(/^\$/, '');
   const s = monthStart(year, month), e = monthEnd(year, month);
   const text = (t) => `${t.store || ''} ${t.description || ''} ${t.category || ''} ${t.notes || ''} ${Number(t.amount).toFixed(2)}`.toLowerCase();
   return transactions
-    .map((t, i) => [t, i])
+    .map((t, i) => /** @type {[Transaction, number]} */ ([t, i]))
     .filter(([t]) => (needle ? text(t).includes(needle) : inRange(t, s, e)))
     .filter(([t]) => category === 'All' || t.category === category)
     .filter(([t]) => method === 'All' || t.method === method)
@@ -561,6 +702,7 @@ export function findTransactions(transactions, { year, month, q = '', category =
 }
 
 // Groups an already sorted list by day, with each day's spending and income.
+/** @param {Transaction[]} list */
 export function groupByDay(list) {
   const groups = [];
   for (const t of list) {
@@ -600,11 +742,13 @@ export function categoryProblem(data, name, renaming = null) {
   return null;
 }
 
+/** @param {Data} data @param {string} name @returns {Data} */
 export function addCategory(data, name) {
   return withCategories({ ...data, budgets: [...data.budgets, newBudget(name.trim())] });
 }
 
 // Renames it everywhere: the budget, every transaction, and subscriptions or bills that use it.
+/** @param {Data} data @param {string} from @param {string} to @returns {Data} */
 export function renameCategory(data, from, to) {
   const name = to.trim();
   if (name === from) return data;
@@ -625,6 +769,7 @@ export function removeCategoryProblem(data, name) {
 }
 
 // Its transactions are kept and move to Uncategorised (added if it is not there).
+/** @param {Data} data @param {string} name @returns {Data} */
 export function removeCategory(data, name) {
   const used = categoryCount(data, name) > 0;
   let budgets = data.budgets.filter((b) => b.category !== name);
